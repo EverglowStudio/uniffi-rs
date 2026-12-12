@@ -587,6 +587,16 @@ pub fn roundtrip_boxed_containers(value: Box<MatrixBoxedContainers>) -> Box<Matr
     value
 }
 
+#[uniffi::export]
+pub fn boxed_members(weights: HashMap<Box<String>, u32>) -> HashSet<Box<u32>> {
+    weights.into_values().map(Box::new).collect()
+}
+
+#[uniffi::export]
+pub fn contains_boxed_member(members: HashSet<Box<u32>>, value: u32) -> bool {
+    members.contains(&value)
+}
+
 #[derive(Debug, uniffi::Object)]
 pub struct MatrixBuffer {
     unknown_value: String,
@@ -1002,6 +1012,7 @@ const nodes: Map<string, MatrixNode | null> = result.nodes;
 const values: Array<number | null> = result.values;
 const weights: Map<string, number> = result.weights;
 const members: Set<number> = result.members;
+const hasWeight: boolean = api.containsBoxedMember(api.boxedMembers(weights), 0);
 "#,
     )
     .unwrap();
@@ -1092,6 +1103,10 @@ const emptyContainers = {
 };
 deepStrictEqual(api.roundtripBoxedContainers(emptyContainers), emptyContainers,
   "boxed empty containers remain empty");
+const members = api.boxedMembers(new Map([["a", 0], ["b", 42], ["c", 42]]));
+deepStrictEqual(members, new Set([0, 42]), "boxed keys and members preserve value equality");
+assert(api.containsBoxedMember(members, 42) && !api.containsBoxedMember(members, 1),
+  "boxed Set arguments use native value membership");
 
 const rawStart = raw["ffi_runtime_matrix_core_record_items"];
 const rawNext = raw["ffi_runtime_matrix_core_record_items_stream_next"];
