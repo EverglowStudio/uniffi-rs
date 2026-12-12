@@ -207,7 +207,7 @@ fn rustc_cfg(target: &Triple) -> anyhow::Result<HashSet<String>> {
     Ok(cfg.lines().map(str::to_owned).collect())
 }
 
-fn parse_meta_str(meta: &Meta) -> syn::Result<String> {
+pub(crate) fn parse_meta_str(meta: &Meta) -> syn::Result<String> {
     match &meta.require_name_value()?.value {
         Expr::Lit(e) => match &e.lit {
             Lit::Str(s) => Ok(s.value()),

@@ -8,7 +8,9 @@ This crate is experimental and not supported by any existing bindings.
 * `#[derive(uniffi::Record)]`, `#[derive(uniffi::Enum)]` and `#[derive(uniffi::Object)]`
 * `#[uniffi::export]`
 * `uniffi::custom_type!`
-* Recursing through modules -- both inline and in separate source files.
+* Recursing through inline and external modules, including string-literal `#[path]`
+  attributes selected by `cfg_attr`. Each active external module must resolve to one
+  source file. Missing files, ambiguous paths and circular inclusions are errors.
 * Parsing UDL and combining the metadata.
 * Conditional compilation using `#[cfg]` and nested `#[cfg_attr]` on crates, modules and declarations.
 * Explicit `callback(...)` contracts on exported functions, constructors, methods and trait methods.

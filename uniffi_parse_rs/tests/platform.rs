@@ -3,7 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 use std::collections::BTreeSet;
-use uniffi_meta::{Metadata, Type};
+use uniffi_meta::{read_metadata, Metadata, Type};
 use uniffi_parse_rs::{CompileEnv, Parser};
 
 #[test]
@@ -165,4 +165,66 @@ fn macro_generated_types_need_compiled_metadata() {
         error.contains("Unknown item") && error.contains("Generated"),
         "{error}"
     );
+}
+
+#[test]
+fn module_paths_select_the_target_file_and_preserve_logical_names() {
+    for (target, unix) in [
+        ("aarch64-apple-darwin", true),
+        ("x86_64-unknown-linux-gnu", true),
+        ("i686-pc-windows-msvc", false),
+        ("wasm32-unknown-unknown", false),
+    ] {
+        let mut parser = Parser::new(target).unwrap();
+        parser
+            .add_crate_root(
+                "module_paths",
+                "src/test_src/module_paths/lib.rs".as_ref(),
+                vec![],
+            )
+            .unwrap();
+        let items = parser
+            .into_uniffi_meta()
+            .unwrap()
+            .remove("module_paths")
+            .unwrap()
+            .items;
+        // Decode the UNIFFI_META_MODULE_PATHS_FUNC_{NATIVE,PORTABLE} statics from
+        // this fixture built for aarch64-apple-darwin and wasm32-unknown-unknown.
+        let bytes: &[u8] = if unix {
+            b"\x00\x3amodule_paths::platform::host::inline::interface::functions\x06native\x00\x00\x00\x00\x01\x05value\x03\x00\x00\x00\x03\x00\x00"
+        } else {
+            b"\x00\x16module_paths::platform\x08portable\x00\x00\x00\x00\x01\x05value\x01\x00\x00\x00\x01\x00\x00"
+        };
+        let Metadata::Func(mut expected) = read_metadata(bytes).unwrap() else {
+            unreachable!();
+        };
+        expected.checksum = None;
+        assert_eq!(
+            items,
+            BTreeSet::from([Metadata::Func(expected)]),
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn invalid_active_module_paths_never_fall_back_to_the_default_file() {
+    for (feature, expected) in [
+        ("missing", "missing.rs"),
+        ("missing_default", "absent.rs"),
+        ("duplicate", "multiple active `path` attributes"),
+        ("nonliteral", "expected string literal"),
+        ("cycle", "Cycle detected"),
+    ] {
+        let mut parser = Parser::new("aarch64-apple-darwin").unwrap();
+        let err = parser
+            .add_crate_root(
+                "module_paths",
+                "src/test_src/module_paths/invalid.rs".as_ref(),
+                vec![feature.into()],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains(expected), "{feature}: {err}");
+    }
 }

@@ -2,14 +2,18 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use syn::{ext::IdentExt, Ident};
+use syn::{ext::IdentExt, Ident, Meta};
 use uniffi_meta::{Metadata, MetadataGroup};
 
 use crate::{
     attrs::extract_docstring,
+    compile_env::parse_meta_str,
     files::{read_to_string, FileId},
     macros, parse_use,
     paths::LookupCache,
@@ -24,8 +28,6 @@ pub struct Module {
     pub vis: Visibility,
     pub crate_root: Utf8PathBuf,
     // Names of all ancestor modules, excluding the crate root, plus this module.
-    //
-    // This is used to determine child module paths
     pub module_names: Vec<String>,
     pub ident: Ident,
     pub docstring: Option<String>,
@@ -35,34 +37,48 @@ pub struct Module {
     pub metadata_from_udl: Vec<uniffi_meta::Metadata>,
 }
 
+// In foo.rs, #[path] is relative to the containing directory but conventional
+// children live under foo/. Crate roots, mod.rs and #[path] files use one directory.
+struct ModuleDirs<'a> {
+    explicit: &'a Utf8Path,
+    conventional: &'a Utf8Path,
+}
+
+impl ModuleDirs<'_> {
+    fn explicit_path(&self, metas: &[Meta]) -> syn::Result<Option<Utf8PathBuf>> {
+        let mut paths = metas.iter().filter(|m| m.path().is_ident("path"));
+        let Some(meta) = paths.next() else {
+            return Ok(None);
+        };
+        if let Some(duplicate) = paths.next() {
+            return Err(syn::Error::new_spanned(
+                duplicate,
+                "multiple active `path` attributes",
+            ));
+        }
+        Ok(Some(self.explicit.join(parse_meta_str(meta)?)))
+    }
+}
+
 impl Module {
     pub fn new_crate_root(ident: Ident, file_path: &Utf8Path, env: &CompileEnv) -> Result<Self> {
         let crate_root = file_path
             .parent()
-            .ok_or_else(|| Error::new_without_location(InvalidPath(file_path.to_path_buf())))?
-            .to_path_buf();
+            .ok_or_else(|| Error::new_without_location(InvalidPath(file_path.to_path_buf())))?;
         let (file_id, content) = read_to_string(file_path)?;
         let file = parse_file(file_id, content)?;
-        let mut module = Self::empty(ident, file_id, Visibility::Public, vec![], crate_root)?;
-        module.add_items(file.attrs, file.items, env)?;
-        Ok(module)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_child(
-        &self,
-        source: FileId,
-        ident: Ident,
-        vis: Visibility,
-        crate_root: Utf8PathBuf,
-        attrs: Vec<syn::Attribute>,
-        items: Vec<syn::Item>,
-        env: &CompileEnv,
-    ) -> Result<Self> {
-        let mut module_names = self.module_names.clone();
-        module_names.push(ident.to_string());
-        let mut module = Self::empty(ident, source, vis, module_names, crate_root)?;
-        module.add_items(attrs, items, env)?;
+        let mut module = Self::empty(
+            ident,
+            file_id,
+            Visibility::Public,
+            vec![],
+            crate_root.to_owned(),
+        )?;
+        let dirs = ModuleDirs {
+            explicit: crate_root,
+            conventional: crate_root,
+        };
+        module.add_file(file, env, &dirs, &mut vec![canonical_path(file_path)?])?;
         Ok(module)
     }
 
@@ -89,79 +105,126 @@ impl Module {
         })
     }
 
-    fn child_module_path(&self, ident: &Ident) -> Option<Utf8PathBuf> {
-        let mut dir = self.crate_root.clone();
-        for name in self.module_names.iter() {
-            dir.push(name);
+    fn add_file(
+        &mut self,
+        file: syn::File,
+        env: &CompileEnv,
+        dirs: &ModuleDirs<'_>,
+        ancestors: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        if let Some(metas) = env
+            .parse_attrs(&file.attrs)
+            .map_err(|e| Error::new_syn(self.source, e))?
+        {
+            self.add_items(metas, file.items, env, dirs, ancestors)?;
         }
-        let candidates = [
-            dir.join(format!("{ident}.rs")),
-            dir.join(format!("{ident}/mod.rs")),
-        ];
-        candidates.into_iter().find(|p| p.exists())
+        Ok(())
     }
 
     fn add_items(
         &mut self,
-        attrs: Vec<syn::Attribute>,
+        metas: Vec<Meta>,
         syn_items: Vec<syn::Item>,
         env: &CompileEnv,
+        dirs: &ModuleDirs<'_>,
+        ancestors: &mut Vec<PathBuf>,
     ) -> Result<()> {
-        let Some(metas) = env
-            .parse_attrs(&attrs)
-            .map_err(|e| Error::new_syn(self.source, e))?
-        else {
-            return Ok(());
-        };
         for meta in metas {
             extract_docstring(&mut self.docstring, &meta);
         }
         for item in syn_items {
-            match item {
-                syn::Item::Mod(submod)
-                    if env
-                        .should_parse_item(&submod.attrs)
-                        .map_err(|e| Error::new_syn(self.source, e))? =>
-                {
-                    let ident = submod.ident.clone();
-                    match submod.content {
-                        None => {
-                            // Ignore missing modules, maybe they're generated by a build.rs
-                            // file.
-                            if let Some(path) = self.child_module_path(&ident) {
-                                let (file_id, content) = read_to_string(&path)?;
-                                let file = parse_file(file_id, content)?;
-                                self.items.push(Item::Module(self.new_child(
-                                    file_id,
-                                    ident.clone(),
-                                    submod.vis.into(),
-                                    self.crate_root.clone(),
-                                    file.attrs,
-                                    file.items,
-                                    env,
-                                )?));
-                            }
-                        }
-                        Some((_, items)) => {
-                            self.items.push(Item::Module(self.new_child(
-                                self.source,
-                                ident.clone(),
-                                submod.vis.into(),
-                                self.crate_root.clone(),
-                                submod.attrs,
-                                items,
-                                env,
-                            )?));
-                        }
-                    }
-                }
-                item => {
-                    self.parse_non_module_item(item, env)
-                        .map_err(|e| Error::new_syn(self.source, e))?;
-                }
+            if let syn::Item::Mod(submod) = item {
+                let Some(metas) = env
+                    .parse_attrs(&submod.attrs)
+                    .map_err(|e| Error::new_syn(self.source, e))?
+                else {
+                    continue;
+                };
+                let child = self.new_child(submod, metas, env, dirs, ancestors)?;
+                self.items.push(Item::Module(child));
+            } else {
+                self.parse_non_module_item(item, env)
+                    .map_err(|e| Error::new_syn(self.source, e))?;
             }
         }
         Ok(())
+    }
+
+    fn new_child(
+        &self,
+        submod: syn::ItemMod,
+        metas: Vec<Meta>,
+        env: &CompileEnv,
+        dirs: &ModuleDirs<'_>,
+        ancestors: &mut Vec<PathBuf>,
+    ) -> Result<Self> {
+        let explicit = dirs
+            .explicit_path(&metas)
+            .map_err(|e| Error::new_syn(self.source, e))?;
+        let ident = submod.ident;
+        let mut names = self.module_names.clone();
+        names.push(ident.to_string());
+        let conventional = dirs.conventional.join(ident.unraw().to_string());
+        let vis = submod.vis.into();
+        if let Some((_, items)) = submod.content {
+            let dir = explicit.unwrap_or(conventional);
+            let dirs = ModuleDirs {
+                explicit: &dir,
+                conventional: &dir,
+            };
+            let mut child = Self::empty(ident, self.source, vis, names, self.crate_root.clone())?;
+            child.add_items(metas, items, env, &dirs, ancestors)?;
+            return Ok(child);
+        }
+
+        let path = if let Some(path) = &explicit {
+            path.clone()
+        } else {
+            let flat = conventional.with_extension("rs");
+            let nested = conventional.join("mod.rs");
+            match (flat.exists(), nested.exists()) {
+                (true, false) => flat,
+                (false, true) => nested,
+                (false, false) => {
+                    return Err(Error::new(
+                        self.source,
+                        ident.span(),
+                        SynError(format!(
+                            "module file not found: expected {flat} or {nested}"
+                        )),
+                    ))
+                }
+                (true, true) => {
+                    return Err(Error::new(
+                        self.source,
+                        ident.span(),
+                        SynError(format!("ambiguous module files: {flat} and {nested}")),
+                    ))
+                }
+            }
+        };
+        let canonical = canonical_path(&path)?;
+        if ancestors.contains(&canonical) {
+            return Err(Error::new(self.source, ident.span(), CycleDetected));
+        }
+        let (file_id, content) = read_to_string(&path)?;
+        let file = parse_file(file_id, content)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| Error::new_without_location(InvalidPath(path.clone())))?;
+        let dirs = ModuleDirs {
+            explicit: parent,
+            conventional: if explicit.is_some() {
+                parent
+            } else {
+                &conventional
+            },
+        };
+        let mut child = Self::empty(ident, file_id, vis, names, self.crate_root.clone())?;
+        ancestors.push(canonical);
+        child.add_file(file, env, &dirs, ancestors)?;
+        ancestors.pop();
+        Ok(child)
     }
 
     pub fn remove_unresolved_items(&mut self) -> Vec<syn::Item> {
@@ -354,6 +417,11 @@ impl Module {
         metadata.items.extend(self.metadata_from_udl.clone());
         Ok(())
     }
+}
+
+fn canonical_path(path: &Utf8Path) -> Result<PathBuf> {
+    path.canonicalize()
+        .map_err(|e| Error::new_without_location(ReadError(path.to_path_buf(), e.to_string())))
 }
 
 fn parse_file(file_id: FileId, content: &str) -> Result<syn::File> {
