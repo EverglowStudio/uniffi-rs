@@ -38,3 +38,10 @@ assert(incMe.get(2) == 4.toByte())
 // Empty buffer must not crash.
 val empty = ByteBuffer.allocateDirect(0)
 fillBytes(empty)
+
+// Method overrides must use the direct buffer declared by the interface.
+val destination = directBufferOf(42, 42, 42)
+ByteWriter().use { writer -> writer.fill(destination) }
+check(destination.get(0) == 0.toByte())
+check(destination.get(1) == 1.toByte())
+check(destination.get(2) == 2.toByte())
