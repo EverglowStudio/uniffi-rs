@@ -33,3 +33,18 @@ pub fn increment_bytes(buf: &mut [u8]) {
         *b = b.wrapping_add(1);
     }
 }
+
+#[derive(Default, uniffi::Object)]
+pub struct ByteWriter;
+
+#[uniffi::export]
+impl ByteWriter {
+    #[uniffi::constructor]
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn fill(&self, destination: &mut [u8]) {
+        fill_bytes(destination);
+    }
+}

@@ -28,3 +28,9 @@ assert(incMe == Data([2, 3, 4]))
 var empty = Data()
 fillBytes(buf: &empty)
 assert(empty == Data())
+
+// Protocol dispatch must keep the inout buffer used by the concrete class.
+let writer: any ByteWriterProtocol = ByteWriter()
+var destination = Data(repeating: 255, count: 3)
+writer.fill(destination: &destination)
+assert(destination == Data([0, 1, 2]))
