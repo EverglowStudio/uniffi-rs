@@ -103,10 +103,11 @@ mod native {
         assert_eq!(block_on(released).unwrap(), driver);
         #[cfg(feature = "tokio")]
         {
-            let generated = block_on(async_compat::Compat::new(async {
+            let generated = block_on(with_runtime(async {
                 tokio::spawn(async { std::thread::current().id() }).await
             }));
             assert_eq!(generated.unwrap(), driver);
+            assert!(tokio::runtime::Handle::try_current().is_err());
         }
     }
 

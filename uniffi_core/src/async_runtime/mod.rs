@@ -31,6 +31,14 @@ pub use time::{sleep, timeout, Elapsed};
 
 use std::{future::Future, pin::Pin};
 
+/// Poll and drop a borrowed future in the same runtime scope as a generated
+/// stream call. With native Tokio support this enters Tokio on a foreign
+/// thread. On WASM or without the `tokio` feature the future runs unchanged.
+/// No task is spawned, so cancelling the caller drops the wrapped future.
+pub fn with_runtime<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    crate::rust_stream_runtime(future)
+}
+
 /// A bound which requires `Send` on native and allows instance-local WASM values.
 #[cfg(not(target_arch = "wasm32"))]
 pub trait SendOutsideWasm: Send {}

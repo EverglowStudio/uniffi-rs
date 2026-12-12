@@ -67,6 +67,9 @@ With the `tokio` feature this is the same runtime used by generated Tokio calls.
 Use `enter_runtime(|| ...)` when a synchronous library constructor needs a
 Tokio context. The scope ends when the closure returns. On WASM it executes
 inline and `spawn` submits work to the current JavaScript event loop.
+For a borrowed future, `with_runtime(future).await` applies the generated
+stream runtime scope through polling and cancellation without spawning a
+task. This enters Tokio on native builds with the `tokio` feature.
 
 `token.drop_guard()` requests cancellation on drop. Calling `guard.disarm()`
 returns the token without cancelling it. Neither operation waits for cleanup.
