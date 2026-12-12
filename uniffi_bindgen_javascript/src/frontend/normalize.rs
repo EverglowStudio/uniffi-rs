@@ -380,6 +380,23 @@ pub fn normalize(input: BindingInput<'_>) -> Result<NormalizedPackage, FrontendE
                 .insert(operation.id);
         }
     }
+    // An external child's policy is only known after all component configs
+    // are resolved. An owned child joins the parent close without a report.
+    let policy = &resolved_config.lifecycle;
+    for id in &policy.owned_methods {
+        let method = &js_operations[id.index() as usize];
+        let Some(ValueType::Named(child)) = &method.return_type else {
+            continue;
+        };
+        if let Some(close) = policy.close_methods.get(&type_id_by_key[child]) {
+            if js_operations[close.index() as usize].return_type.is_some() {
+                return Err(FrontendError::Contract(format!(
+                    "lifecycle owned method {} returns {child} with a close report. Close this resource independently",
+                    method.source_key
+                )));
+            }
+        }
+    }
     let api = JsApiIr {
         target_universe,
         resolved_config,
@@ -3726,6 +3743,45 @@ mod tests {
         });
         let error = normalize(BindingInput::new(&[metadata_component(group)])).unwrap_err();
         assert!(error.to_string().contains("mixes named and tuple fields"));
+    }
+
+    #[test]
+    fn external_owned_child_cannot_lose_a_close_report() {
+        let mut parent = component_idl(
+            "parent_crate",
+            r#"
+                namespace parent {};
+                [External="child_crate"] typedef interface Child;
+                interface Parent { Child child(); [Async] void close(); };
+            "#,
+        );
+        parent
+            .config
+            .lifecycle
+            .close_methods
+            .insert("Parent".into(), "close".into());
+        parent
+            .config
+            .lifecycle
+            .owned_methods
+            .insert("Parent.child".into());
+        let child = |result: &str| {
+            let mut component = component_idl(
+                "child_crate",
+                &format!("namespace child {{}}; interface Child {{ [Async] {result} close(); }};"),
+            );
+            component
+                .config
+                .lifecycle
+                .close_methods
+                .insert("Child".into(), "close".into());
+            component
+        };
+        let mut components = [parent, child("u32")];
+        let error = normalize(BindingInput::new(&components)).unwrap_err();
+        assert!(error.to_string().contains("with a close report"), "{error}");
+        components[1] = child("void");
+        normalize(BindingInput::new(&components)).unwrap();
     }
 
     #[test]
