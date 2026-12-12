@@ -115,6 +115,9 @@ runtime file. No generated runtime implementation is stored as a `.ts` file;
   plain objects or serialized entry arrays.
 - Records are plain interfaces with companion value helpers. They do not hide
   native handles.
+- Byte results use `Uint8Array<ArrayBuffer>`. Ordinary byte inputs can also
+  use a shared backing store. TypeScript declarations require typed array
+  generics, including in records and tagged enum payloads.
 - Unit enums are frozen value objects with string-literal declaration types.
 - Strict ArkTS exposes each declared error class directly from `Index.ets`.
   It does not re-export class constructors as component-object fields because
@@ -128,6 +131,21 @@ runtime file. No generated runtime implementation is stored as a `.ts` file;
 - Declared errors are normalized as `UniffiError` with `errorName`, `variant`,
   `data`, `message`, and backend stack information when available.
 
+### Writable byte views
+
+Synchronous Node and browser Wasm operations can take a direct Rust
+`&mut [u8]` argument. Pass an attached, in-bounds `Uint8Array` backed by an
+`ArrayBuffer`. Subarrays keep their offsets and lengths. The facade checks
+the actual view and passes it to the host without copying. The host takes an
+independent snapshot for each argument and writes the results back in
+argument order before returning or throwing a declared business error.
+Later arguments overwrite overlapping ranges. Each snapshot costs temporary
+storage proportional to the view length.
+
+Shared buffers, asynchronous calls, callbacks, stream entrypoints, and
+defaulted writable arguments are unsupported. Electron and Harmony packages
+reject writable parameters at generation time.
+
 ### Resource and service lifetimes
 
 Declare lifecycle roles explicitly in the shared `uniffi.toml` section, using
@@ -136,21 +154,24 @@ Rust source type and method names before language renaming:
 ```toml
 [bindings.lifecycle]
 close_methods = { ChatClient = "close", Subscription = "close" }
+cleanup_methods = ["ChatClient.return_lease"]
 owned_methods = ["ChatClient.auth", "ChatClient.conversation"]
 cached_methods = ["ChatClient.auth"]
 ```
 
-Every named method must exist. A close method must be async, take no business
-arguments, and return unit or `Result<unit, E>`. An owned method must return an
-object directly; its receiver owns that reference. A cached method must also
-be owned, synchronous, and take no arguments. Invalid declarations are rejected
+Every named method must exist. A close method must be async and take no business
+arguments. It can return a report or a declared error. An owned method returns
+an object directly. Its receiver owns that reference, and the child cannot
+have a separate close report. A cached method must also be owned, synchronous,
+and take no arguments. Invalid declarations are rejected
 before rendering. Parameterized services are not strongly cached, and roles
 are not inferred from names.
 
 For a configured resource, await its business close method, for example
 `await client.close()`. ECMAScript also maps `[Symbol.asyncDispose]` to that
 method when the runtime supports it; there is no synchronous disposal protocol.
-Repeated or concurrent closes share one promise, including failure. A caller's
+Repeated or concurrent closes share the same result or failure. Async disposal
+waits for cleanup and discards a successful report. A caller's
 `CallOptions.signal` cannot cancel this shared cleanup. Close waits for native
 cleanup, owned streams, and in-flight calls, then releases the resource and its
 owned references. Other methods on a closing or closed resource, or its owned
@@ -159,6 +180,11 @@ shared platform session or another client.
 Normal owner shutdown ends its owned streams with `done: true`, including a
 pending pull after cleanup. Concurrent stream or cleanup errors remain visible.
 Explicit stream `cancel()` or `return()` retains its cancellation semantics.
+
+An async method listed in `cleanup_methods` ignores caller cancellation and
+delivers its result without closing the wrapper. This also suits a business
+close that must publish a final state through an observation stream. Consume
+the terminal state before releasing that ordinary reference.
 
 Ordinary service references are automatically reclaimed through weak wrapper
 state and finalization; they need no per-call disposal. A cached accessor reuses
