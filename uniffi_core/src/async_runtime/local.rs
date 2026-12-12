@@ -756,14 +756,8 @@ impl Owner {
         let owner = self.clone();
         let task_releases = releases.clone();
         let task = async move {
-            let result = AssertUnwindSafe(run).catch_unwind().await;
-            let cleanup = context.wait_closed().await;
-            let mut result = match (result, cleanup) {
-                (Ok(Ok(value)), Ok(())) => Ok(value),
-                (Ok(Err(_)), Ok(())) => Err(TaskError::Cancelled),
-                _ => Err(TaskError::Panicked),
-            };
-            let completion = if matches!(result, Err(TaskError::Panicked)) {
+            let mut result = super::task::run_task(run, context).await;
+            let completion = if matches!(result.business, Err(TaskError::Panicked)) {
                 Err(LocalError::Panicked)
             } else {
                 Ok(())
@@ -778,7 +772,8 @@ impl Owner {
                 Ok(())
             };
             if business_released.is_err() {
-                result = Err(TaskError::Panicked);
+                result.business = Err(TaskError::Panicked);
+                result.cleanup = Err(super::CleanupFailure::Panicked);
             }
             let delivery = CallContext::new(CancellationToken::new());
             let delivered = AssertUnwindSafe(delivery.run(async move {

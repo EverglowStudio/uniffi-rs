@@ -58,6 +58,34 @@ pin for subsequent polls. End the owning scope, or use an owning
 `Pin<Box<Run<_>>>`, when you need to drop the call at an explicit point;
 dropping a `Pin<&mut Run<_>>` reference alone does not destroy the call.
 
+### Submitting tasks and observing cleanup
+
+Use `async_runtime::spawn` directly in a synchronous callback or destructor.
+It borrows the current Tokio runtime, which its owner must keep driving. On
+a foreign thread without Tokio it enters a shared, lazily started runtime.
+With the `tokio` feature this is the same runtime used by generated Tokio calls.
+Use `enter_runtime(|| ...)` when a synchronous library constructor needs a
+Tokio context. The scope ends when the closure returns. On WASM it executes
+inline and `spawn` submits work to the current JavaScript event loop.
+
+`token.drop_guard()` requests cancellation on drop. Calling `guard.disarm()`
+returns the token without cancelling it. Neither operation waits for cleanup.
+
+For a release that can fail, register a future returning `Result<(), E>` with
+`CallContext::defer_cleanup_result`. The first reported error remains available
+through `wait_cleanup()` after all releases finish. A cleanup panic takes
+precedence on targets that support unwinding. `wait_closed()` keeps its
+drain and panic contract. Use `wait_cleanup()` to check an acknowledgement.
+
+`TaskHandle::wait()` consumes the handle and returns the ordinary task result.
+Use `wait_outcome()` for the task result and the separate cleanup result. For
+cloneable outputs, `handle.shared()` gives read-only observers of that same
+outcome. Each observer can call `wait()` repeatedly or check `completed()`.
+Dropping a wait or the last observer leaves the task running. Retain the
+handle's cancellation token before sharing if the owner needs to cancel it.
+For cooperative shutdown, give the worker a separate stop token it can
+observe at its own shutdown boundary.
+
 ### Streams and factories
 
 Stream arguments use `UniFfiInputStream<T, E>` for host-produced input on

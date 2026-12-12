@@ -134,7 +134,8 @@ impl<T, E> LocalStreamProxy<T, E> {
         // result is sent after owner-local destruction and registered cleanup.
         let result = match Pin::new(&mut task.result).poll(cx) {
             Poll::Pending => return Poll::Pending,
-            Poll::Ready(result) => result.unwrap_or(Err(TaskError::ExecutorStopped)),
+            Poll::Ready(Ok(outcome)) => outcome.business,
+            Poll::Ready(Err(_)) => Err(TaskError::ExecutorStopped),
         };
         drop(self.task.take());
         self.done = true;

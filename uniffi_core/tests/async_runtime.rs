@@ -46,6 +46,7 @@ mod native {
     use std::{
         cell::Cell,
         future::Future,
+        io::{Error, ErrorKind},
         pin::Pin,
         sync::{
             atomic::{AtomicUsize, Ordering},
@@ -58,6 +59,281 @@ mod native {
     fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
         Pin::new(future).poll(&mut Context::from_waker(&noop_waker()))
     }
+
+    #[test]
+    fn drop_guard_disarms_only_its_own_cancellation() {
+        let token = CancellationToken::new();
+        let armed = token.clone().drop_guard();
+        let transfer = token.clone().drop_guard();
+        assert!(!transfer.token().is_cancelled());
+        let transferred = transfer.disarm();
+        let mut waiting = Box::pin(transferred.cancelled());
+        assert!(poll_once(&mut waiting).is_pending());
+        std::thread::spawn(move || drop(armed)).join().unwrap();
+        assert!(poll_once(&mut waiting).is_ready());
+        assert!(token.drop_guard().disarm().is_cancelled());
+    }
+
+    #[test]
+    fn foreign_thread_enters_synchronously_and_can_submit_from_drop() {
+        struct Release(Option<oneshot::Sender<std::thread::ThreadId>>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let released = self.0.take().unwrap();
+                drop(spawn(async move {
+                    released.send(std::thread::current().id()).unwrap();
+                }));
+            }
+        }
+        let (release, released) = oneshot::channel();
+        let driver = std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            let driver = enter_runtime(|| {
+                assert!(tokio::runtime::Handle::try_current().is_ok());
+                enter_runtime(|| tokio::spawn(async { std::thread::current().id() }))
+            });
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            drop(Release(Some(release)));
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            driver
+        })
+        .join()
+        .unwrap();
+        let driver = block_on(driver).unwrap();
+        assert_eq!(block_on(released).unwrap(), driver);
+        #[cfg(feature = "tokio")]
+        {
+            let generated = block_on(async_compat::Compat::new(async {
+                tokio::spawn(async { std::thread::current().id() }).await
+            }));
+            assert_eq!(generated.unwrap(), driver);
+        }
+    }
+
+    #[test]
+    fn entry_and_large_submission_borrow_the_callers_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let caller = std::thread::current().id();
+        let capture = [7u8; 128 * 1024];
+        let (driver, task) = {
+            let _entered = runtime.enter();
+            let driver = enter_runtime(|| tokio::spawn(async { std::thread::current().id() }));
+            let work = async move {
+                tokio::task::yield_now().await;
+                (
+                    std::thread::current().id(),
+                    capture.iter().map(|&n| usize::from(n)).sum::<usize>(),
+                )
+            };
+            assert!(std::mem::size_of_val(&work) >= 128 * 1024);
+            (driver, spawn(work))
+        };
+        runtime.block_on(async {
+            assert_eq!(driver.await.unwrap(), caller);
+            assert_eq!(task.wait().await.unwrap(), (caller, 7 * 128 * 1024));
+        });
+    }
+
+    fn missing_ack(result: Result<(), CleanupFailure>) -> Arc<dyn std::error::Error + Send + Sync> {
+        let Err(CleanupFailure::Reported(error)) = result else {
+            panic!("expected an application cleanup failure")
+        };
+        assert_eq!(
+            error.downcast_ref::<Error>().unwrap().kind(),
+            ErrorKind::BrokenPipe
+        );
+        error
+    }
+
+    #[test]
+    fn reported_cleanup_drains_nested_work_after_call_and_waiter_drop() {
+        let context = CallContext::new(CancellationToken::new());
+        let (release, gate) = oneshot::channel();
+        context
+            .defer_cleanup_result(async move {
+                current_context()
+                    .unwrap()
+                    .defer_cleanup_result(async move {
+                        gate.await.unwrap();
+                        Err(Error::from(ErrorKind::Other))
+                    })
+                    .unwrap();
+                Err(Error::from(ErrorKind::BrokenPipe))
+            })
+            .unwrap();
+        drop(context.run(pending::<()>()));
+        let mut interrupted = Box::pin(context.wait_cleanup());
+        assert!(poll_once(&mut interrupted).is_pending());
+        drop(interrupted);
+        let mut observer = Box::pin(context.wait_cleanup());
+        assert!(poll_once(&mut observer).is_pending());
+        release.send(()).unwrap();
+        let first = missing_ack(block_on(observer));
+        let again = missing_ack(block_on(context.wait_cleanup()));
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(
+            context.defer_cleanup_result(async { Ok::<_, Error>(()) }),
+            Err(CleanupClosed)
+        );
+    }
+
+    #[test]
+    fn shared_observers_retain_both_failures_after_drain_without_cancelling_work() {
+        let (started, draining) = oneshot::channel();
+        let (release, gate) = oneshot::channel();
+        let task = spawn(async move {
+            current_context()
+                .unwrap()
+                .defer_cleanup_result(async move {
+                    started.send(()).unwrap();
+                    gate.await.unwrap();
+                    Err(Error::from(ErrorKind::BrokenPipe))
+                })
+                .unwrap();
+            Err::<(), _>("business")
+        });
+        let owner = task.cancellation_token();
+        let shared = task.shared();
+        let other = shared.clone();
+        let mut abandoned = Box::pin(shared.wait());
+        assert!(poll_once(&mut abandoned).is_pending());
+        drop(abandoned);
+        block_on(draining).unwrap();
+        assert!(!owner.is_cancelled());
+        assert!(shared.completed().is_none());
+        let mut first = Box::pin(shared.wait());
+        let mut second = Box::pin(other.wait());
+        assert!(poll_once(&mut first).is_pending());
+        assert!(poll_once(&mut second).is_pending());
+        owner.cancel(); // Business has already committed. Cleanup must continue.
+        assert!(shared.completed().is_none());
+        release.send(()).unwrap();
+        let first = block_on(first);
+        assert_eq!(first.business, Ok(Err("business")));
+        let cause = missing_ack(first.cleanup);
+        for outcome in [
+            block_on(second),
+            block_on(other.wait()),
+            shared.completed().unwrap(),
+        ] {
+            assert_eq!(outcome.business, Ok(Err("business")));
+            assert!(Arc::ptr_eq(&cause, &missing_ack(outcome.cleanup)));
+        }
+    }
+
+    #[test]
+    fn task_guard_cancellation_and_cleanup_failure_are_both_observable() {
+        let (started, ready) = oneshot::channel();
+        let (entered, cleaning) = oneshot::channel();
+        let (release, gate) = oneshot::channel();
+        let task = spawn(async move {
+            current_context()
+                .unwrap()
+                .defer_cleanup_result(async move {
+                    entered.send(()).unwrap();
+                    gate.await.unwrap();
+                    Err(Error::from(ErrorKind::BrokenPipe))
+                })
+                .unwrap();
+            started.send(()).unwrap();
+            pending::<()>().await;
+        });
+        let guard = task.cancellation_token().drop_guard();
+        block_on(ready).unwrap();
+        drop(guard);
+        block_on(cleaning).unwrap();
+        let mut outcome = Box::pin(task.wait_outcome());
+        assert!(poll_once(&mut outcome).is_pending());
+        release.send(()).unwrap();
+        let outcome = block_on(outcome);
+        assert_eq!(outcome.business, Err(TaskError::Cancelled));
+        missing_ack(outcome.cleanup);
+    }
+
+    #[test]
+    fn executor_loss_is_visible_before_any_shared_wait() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let shared = runtime.block_on(async { spawn(pending::<()>()).shared() });
+        drop(runtime);
+        for outcome in [shared.completed().unwrap(), block_on(shared.wait())] {
+            assert_eq!(outcome.business, Err(TaskError::ExecutorStopped));
+            assert!(matches!(
+                outcome.cleanup,
+                Err(CleanupFailure::ExecutorStopped)
+            ));
+        }
+    }
+
+    #[test]
+    fn dropping_all_shared_observers_does_not_cancel_the_task() {
+        let (release, gate) = oneshot::channel();
+        let (done, finished) = oneshot::channel();
+        let task = spawn(async move {
+            gate.await.unwrap();
+            done.send(
+                current_context()
+                    .unwrap()
+                    .cancellation_token()
+                    .is_cancelled(),
+            )
+            .unwrap();
+        });
+        let shared = task.shared();
+        let mut waiting = Box::pin(shared.wait());
+        assert!(poll_once(&mut waiting).is_pending());
+        drop(waiting);
+        drop(shared);
+        release.send(()).unwrap();
+        assert!(!block_on(finished).unwrap());
+    }
+
+    #[test]
+    fn local_task_preserves_its_value_and_the_shared_cleanup_error() {
+        let owner = LocalExecutor::new(1).unwrap();
+        let task = block_on(owner.spawn(|| async {
+            current_context()
+                .unwrap()
+                .defer_cleanup_result(async { Err(Error::from(ErrorKind::BrokenPipe)) })
+                .unwrap();
+            42
+        }))
+        .unwrap()
+        .shared();
+        let outcome = block_on(task.wait());
+        assert_eq!(outcome.business, Ok(42));
+        missing_ack(outcome.cleanup);
+        block_on(owner.close()).unwrap();
+    }
+
+    #[test]
+    fn panics_remain_distinct_from_reported_cleanup_failures() {
+        let task = spawn(async {
+            current_context()
+                .unwrap()
+                .defer_cleanup_result(async { Err(Error::from(ErrorKind::BrokenPipe)) })
+                .unwrap();
+            panic!("business");
+        });
+        let outcome: TaskOutcome<()> = block_on(task.wait_outcome());
+        assert_eq!(outcome.business, Err(TaskError::Panicked));
+        missing_ack(outcome.cleanup);
+
+        let task = spawn(async {
+            let context = current_context().unwrap();
+            context
+                .defer_cleanup_result(async { Err(Error::from(ErrorKind::BrokenPipe)) })
+                .unwrap();
+            context.defer_cleanup(async { panic!("cleanup") }).unwrap();
+        });
+        let outcome = block_on(task.wait_outcome());
+        assert_eq!(outcome.business, Err(TaskError::Panicked));
+        assert!(matches!(outcome.cleanup, Err(CleanupFailure::Panicked)));
+    }
+
     struct DropCleanup {
         drops: Arc<AtomicUsize>,
         release: Option<oneshot::Receiver<()>>,

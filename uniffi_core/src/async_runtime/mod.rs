@@ -6,8 +6,9 @@
 //! Ordinary [`CallContext::run`] retains auto traits and needs no executor.
 //!
 //! Cancellation drops the business future before polling explicitly registered
-//! cleanup. Dropping a `Run` also drops its business future synchronously; retain
-//! the context and await [`CallContext::wait_closed`] to drive remaining cleanup.
+//! cleanup. Dropping a `Run` also drops its business future synchronously. Retain
+//! the context and await [`CallContext::wait_cleanup`] to drain releases and
+//! inspect any reported failures.
 //! Arbitrary Rust destructors cannot perform asynchronous cleanup automatically.
 
 pub mod actor;
@@ -18,13 +19,14 @@ mod task;
 mod time;
 
 pub use context::{
-    current_context, CallContext, CancellationToken, Cancelled, CleanupClosed, CleanupFailed, Run,
+    current_context, CallContext, CancellationToken, Cancelled, CleanupClosed, CleanupFailed,
+    CleanupFailure, DropGuard, Run,
 };
 pub use local::{
     defer_local_cleanup, spawn_local, LocalBoxFuture, LocalError, LocalExecutor, LocalObject,
 };
 pub use local_stream::local_stream;
-pub use task::{spawn, TaskError, TaskHandle};
+pub use task::{enter_runtime, spawn, SharedTask, TaskError, TaskHandle, TaskOutcome};
 pub use time::{sleep, timeout, Elapsed};
 
 use std::{future::Future, pin::Pin};

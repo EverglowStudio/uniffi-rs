@@ -1,11 +1,59 @@
-//! Tasks on the current native runtime or WASM event loop.
+//! Task submission from Rust and synchronous foreign callbacks.
 
 use std::{fmt, future::Future, panic::AssertUnwindSafe};
 
 use futures_channel::oneshot;
-use futures_util::FutureExt;
+use futures_util::{future::Shared, FutureExt};
 
-use super::{CallContext, CancellationToken, SendOutsideWasm};
+use super::{CallContext, CancellationToken, CleanupFailure, Run, SendOutsideWasm};
+
+/// Run a synchronous operation in the current Tokio context, entering the
+/// process-wide runtime when called from a foreign thread. The scope ends when
+/// `operation` returns. It never blocks on a future or drives a borrowed
+/// runtime. On WASM the operation runs directly in the current JS instance.
+///
+/// # Panics
+///
+/// Panics if the native runtime or its driver thread cannot be started.
+pub fn enter_runtime<T>(operation: impl FnOnce() -> T) -> T {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _entered = tokio::runtime::Handle::try_current()
+        .is_err()
+        .then(|| foreign_runtime().enter());
+    operation()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn foreign_runtime() -> &'static tokio::runtime::Handle {
+    use std::sync::OnceLock;
+    use tokio::runtime::Handle;
+
+    static RUNTIME: OnceLock<Handle> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        // Compat exposes its runtime only while polling. Capture its handle
+        // once so synchronous entry and generated Tokio calls share a driver.
+        #[cfg(feature = "tokio")]
+        {
+            async_compat::Compat::new(async { Handle::current() })
+                .now_or_never()
+                .expect("runtime handle lookup is synchronous")
+        }
+        // The standalone async-runtime feature has no async-compat dependency.
+        #[cfg(not(feature = "tokio"))]
+        {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("failed to create UniFFI runtime");
+            let handle = runtime.handle().clone();
+            std::thread::Builder::new()
+                .name("uniffi-runtime".into())
+                .spawn(move || runtime.block_on(std::future::pending::<()>()))
+                .expect("failed to start UniFFI runtime");
+            handle
+        }
+    })
+}
 
 /// A task's terminal failure, separate from any business error in its output.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,6 +79,39 @@ impl fmt::Display for TaskError {
 
 impl std::error::Error for TaskError {}
 
+/// The ordinary task result and its release confirmation. A business `Result`
+/// stays inside `T` so a reported cleanup failure cannot overwrite it.
+#[must_use = "check the task result and its cleanup confirmation"]
+#[derive(Clone, Debug)]
+pub struct TaskOutcome<T> {
+    /// Same outcome as [`TaskHandle::wait`], including any actual panic.
+    pub business: Result<T, TaskError>,
+    /// A reported error, a cleanup panic, or a missing confirmation.
+    pub cleanup: Result<(), CleanupFailure>,
+}
+
+impl<T> TaskOutcome<T> {
+    fn stopped() -> Self {
+        Self {
+            business: Err(TaskError::ExecutorStopped),
+            cleanup: Err(CleanupFailure::ExecutorStopped),
+        }
+    }
+}
+
+pub(super) async fn run_task<F: Future>(
+    run: Run<F>,
+    context: CallContext,
+) -> TaskOutcome<F::Output> {
+    let business = match AssertUnwindSafe(run).catch_unwind().await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(_)) => Err(TaskError::Cancelled),
+        Err(_) => Err(TaskError::Panicked),
+    };
+    let cleanup = context.wait_cleanup().await;
+    TaskOutcome { business, cleanup }
+}
+
 /// A task's cancellation control and single result receiver.
 ///
 /// Dropping this handle (or an in-progress wait) detaches the task. Keep the
@@ -38,7 +119,7 @@ impl std::error::Error for TaskError {}
 #[derive(Debug)]
 pub struct TaskHandle<T> {
     pub(super) cancellation: CancellationToken,
-    pub(super) result: oneshot::Receiver<Result<T, TaskError>>,
+    pub(super) result: oneshot::Receiver<TaskOutcome<T>>,
 }
 
 impl<T> TaskHandle<T> {
@@ -53,9 +134,24 @@ impl<T> TaskHandle<T> {
         self.cancellation.cancel();
     }
 
-    /// Consume the handle and await the result and registered cleanup.
+    /// Await the ordinary task result after all registered cleanup. Use
+    /// [`Self::wait_outcome`] to inspect reported cleanup failures separately.
     pub async fn wait(self) -> Result<T, TaskError> {
-        self.result.await.unwrap_or(Err(TaskError::ExecutorStopped))
+        self.wait_outcome().await.business
+    }
+
+    /// Consume the handle and await both phases, including when cancelled.
+    pub async fn wait_outcome(self) -> TaskOutcome<T> {
+        self.result.await.unwrap_or_else(|_| TaskOutcome::stopped())
+    }
+
+    /// Convert this handle into cloneable observers of the same completion.
+    /// Retain [`Self::cancellation_token`] first if the owner needs to cancel.
+    pub fn shared(self) -> SharedTask<T>
+    where
+        T: Clone,
+    {
+        SharedTask(self.result.shared())
     }
 
     /// Request cancellation and await the result and registered cleanup.
@@ -66,17 +162,37 @@ impl<T> TaskHandle<T> {
     }
 }
 
-/// Spawn an independent task on the current executor.
+/// Read-only observation of an eagerly submitted task. Dropping any or all
+/// observers, including pending waits, leaves the task running.
+#[derive(Clone, Debug)]
+pub struct SharedTask<T>(Shared<oneshot::Receiver<TaskOutcome<T>>>);
+
+impl<T: Clone> SharedTask<T> {
+    /// Wait for a copy of the terminal outcome, including registered cleanup.
+    pub async fn wait(&self) -> TaskOutcome<T> {
+        self.0
+            .clone()
+            .await
+            .unwrap_or_else(|_| TaskOutcome::stopped())
+    }
+
+    /// Read a completed outcome without waiting, even before the first wait.
+    pub fn completed(&self) -> Option<TaskOutcome<T>> {
+        self.wait().now_or_never()
+    }
+}
+
+/// Spawn an independent task on the current executor or the shared runtime
+/// used by [`enter_runtime`] on a foreign thread.
 ///
-/// Native futures and outputs must be `Send`; neither needs to be `Sync`. WASM
+/// Native futures and outputs must be `Send`. Neither needs to be `Sync`. WASM
 /// futures and outputs may hold local values such as `Rc` and `JsValue`. Spawn
 /// does not inherit its caller's cancellation: the returned handle owns it.
-/// Panics become [`TaskError::Panicked`] only when the target supports unwinding;
-/// panic-abort targets cannot recover a panic.
+/// Panics become [`TaskError::Panicked`] only on targets that support unwinding.
 ///
 /// # Panics
 ///
-/// On native this panics outside a Tokio runtime. It does not create a runtime.
+/// Startup requirements match [`enter_runtime`].
 pub fn spawn<F>(future: F) -> TaskHandle<F::Output>
 where
     F: Future + SendOutsideWasm + 'static,
@@ -85,22 +201,19 @@ where
     let cancellation = CancellationToken::new();
     let context = CallContext::new(cancellation.clone());
     let (sender, result) = oneshot::channel();
-    // Establish the drop scope before submitting: even an executor that drops
-    // the task without polling it must drop business captures in their context.
+    // Keep large inline captures off the submission stack across runtime entry.
+    #[cfg(not(target_arch = "wasm32"))]
+    let future = Box::pin(future);
+    // An executor that drops a task before its first poll must still drop
+    // business captures in their context.
     let run = context.run(future);
     let task = async move {
-        let result = AssertUnwindSafe(run).catch_unwind().await;
-        let cleanup = context.wait_closed().await;
-        let result = match (result, cleanup) {
-            (Ok(Ok(output)), Ok(())) => Ok(output),
-            (Ok(Err(_)), Ok(())) => Err(TaskError::Cancelled),
-            _ => Err(TaskError::Panicked),
-        };
+        let result = run_task(run, context).await;
         // A detached handle has no receiver; the output is simply dropped here.
         let _ = sender.send(result);
     };
     #[cfg(not(target_arch = "wasm32"))]
-    drop(tokio::spawn(task));
+    enter_runtime(|| drop(tokio::spawn(task)));
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(task);
     TaskHandle {
@@ -299,11 +412,5 @@ mod tests {
             runtime().block_on(handle.wait()),
             Err(TaskError::ExecutorStopped)
         );
-    }
-
-    #[test]
-    #[should_panic(expected = "there is no reactor running")]
-    fn spawn_without_runtime_panics() {
-        drop(spawn(async {}));
     }
 }

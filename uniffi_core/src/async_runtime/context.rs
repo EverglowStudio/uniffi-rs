@@ -1,4 +1,4 @@
-use super::{BoxFuture, SendOutsideWasm};
+use super::{BoxFuture, SendOutsideWasm, SyncOutsideWasm};
 use futures_channel::oneshot;
 use futures_util::{
     future::Shared, stream::FuturesUnordered, task::AtomicWaker, FutureExt, StreamExt,
@@ -26,7 +26,8 @@ use std::sync::{Arc as ContextRef, Weak};
 
 type Signal = Shared<oneshot::Receiver<()>>;
 type CancellationSignal = BoxFuture<'static, ()>;
-type Cleanup = Shared<BoxFuture<'static, Result<(), CleanupFailed>>>;
+type CleanupFuture = BoxFuture<'static, Result<(), CleanupFailure>>;
+type Cleanup = Shared<CleanupFuture>;
 type Panic = Box<dyn Any + Send>;
 
 /// A cancellation request. Cancellation is not proof that a call has closed.
@@ -34,6 +35,32 @@ type Panic = Box<dyn Any + Send>;
 pub struct CancellationToken {
     state: Arc<TokenState>,
 }
+
+/// Cancels its token when dropped, unless ownership is recovered with [`Self::disarm`].
+#[must_use = "dropping the guard immediately requests cancellation"]
+#[derive(Debug)]
+pub struct DropGuard(Option<CancellationToken>);
+
+impl DropGuard {
+    /// Borrow the token while cancellation on drop remains armed.
+    pub fn token(&self) -> &CancellationToken {
+        self.0.as_ref().unwrap()
+    }
+
+    /// Recover the token without cancelling it or affecting other guards.
+    pub fn disarm(mut self) -> CancellationToken {
+        self.0.take().unwrap()
+    }
+}
+
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        if let Some(token) = &self.0 {
+            token.cancel();
+        }
+    }
+}
+
 struct TokenState {
     cancelled: AtomicBool,
     notification: Notify,
@@ -86,6 +113,11 @@ impl CancellationToken {
     pub fn is_cancelled(&self) -> bool {
         self.state.cancelled.load(Ordering::Acquire)
     }
+    /// Request cancellation when the returned guard is dropped. This never
+    /// waits for cleanup. Use [`DropGuard::disarm`] to transfer ownership.
+    pub fn drop_guard(self) -> DropGuard {
+        DropGuard(Some(self))
+    }
     pub async fn cancelled(&self) {
         // Tokio 1.38 records notify_waiters broadcasts from Notified creation,
         // even before its first poll. Create it before checking the flag so a
@@ -120,6 +152,41 @@ pub struct CleanupClosed;
 /// At least one registered cleanup future panicked. Remaining cleanup was drained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CleanupFailed;
+
+/// Outcome of a failed release, independent of the business value. All
+/// observers share the original error, including its concrete type and source.
+#[derive(Debug, Clone)]
+pub enum CleanupFailure {
+    /// A release returned an application error.
+    #[cfg(not(target_arch = "wasm32"))]
+    Reported(Arc<dyn std::error::Error + Send + Sync>),
+    /// A release returned an instance-local application error.
+    #[cfg(target_arch = "wasm32")]
+    Reported(std::rc::Rc<dyn std::error::Error>),
+    /// A cleanup future or its destructor unwound.
+    Panicked,
+    /// The executor stopped before it could confirm cleanup.
+    ExecutorStopped,
+}
+
+impl fmt::Display for CleanupFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Reported(_) => f.write_str("a registered cleanup failed"),
+            Self::Panicked => CleanupFailed.fmt(f),
+            Self::ExecutorStopped => f.write_str("executor stopped before cleanup was confirmed"),
+        }
+    }
+}
+impl std::error::Error for CleanupFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Reported(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
 macro_rules! error {
     ($ty:ty, $message:literal) => {
         impl fmt::Display for $ty {
@@ -156,8 +223,8 @@ struct Inner {
     cleanup_waker: AtomicWaker,
 }
 struct CallState {
-    closed: Option<Result<(), CleanupFailed>>,
-    cleanup: Vec<BoxFuture<'static, ()>>,
+    closed: Option<Result<(), CleanupFailure>>,
+    cleanup: Vec<CleanupFuture>,
     closing: Option<Cleanup>,
     notification: Option<Notification>,
 }
@@ -251,12 +318,29 @@ impl CallContext {
     where
         F: Future<Output = ()> + SendOutsideWasm + 'static,
     {
+        self.register_cleanup(Box::pin(future.map(|()| Ok(()))))
+    }
+    /// Register a release that can report a failure without panicking.
+    ///
+    /// The first observed error is retained unless a cleanup panics.
+    /// All releases still run. Read the report with [`Self::wait_cleanup`] or
+    /// [`super::TaskHandle::wait_outcome`]. A report never replaces a business value.
+    pub fn defer_cleanup_result<F, E>(&self, future: F) -> Result<(), CleanupClosed>
+    where
+        F: Future<Output = Result<(), E>> + SendOutsideWasm + 'static,
+        E: std::error::Error + SendOutsideWasm + SyncOutsideWasm + 'static,
+    {
+        self.register_cleanup(Box::pin(future.map(|result| {
+            result.map_err(|error| CleanupFailure::Reported(ContextRef::new(error)))
+        })))
+    }
+    fn register_cleanup(&self, future: CleanupFuture) -> Result<(), CleanupClosed> {
         {
             let mut state = self.inner.state.lock();
             if state.closed.is_some() {
                 return Err(CleanupClosed);
             }
-            state.cleanup.push(Box::pin(future));
+            state.cleanup.push(future);
         }
         self.inner.cleanup_waker.wake();
         Ok(())
@@ -284,13 +368,22 @@ impl CallContext {
     /// Multiple waiters share the same cleanup work. Cancelling/dropping one
     /// waiter does not discard work; another waiter can resume it. Before `run`
     /// has been dropped or finished this waits for that call, without cancelling it.
-    /// A panic is reported only after the other cleanup futures finish.
+    /// This checks for panics after draining. Use [`Self::wait_cleanup`] to
+    /// also receive failures reported by [`Self::defer_cleanup_result`].
     pub async fn wait_closed(&self) -> Result<(), CleanupFailed> {
+        match self.wait_cleanup().await {
+            Ok(()) | Err(CleanupFailure::Reported(_)) => Ok(()),
+            Err(_) => Err(CleanupFailed),
+        }
+    }
+    /// Wait for the same drain as [`Self::wait_closed`] and return its full
+    /// result. A dropped observer never cancels the call or its cleanup.
+    pub async fn wait_cleanup(&self) -> Result<(), CleanupFailure> {
         loop {
             let (cleanup, notification) = {
                 let mut state = self.inner.state.lock();
-                if let Some(result) = state.closed {
-                    return result;
+                if let Some(result) = &state.closed {
+                    return result.clone();
                 }
                 if let Some(cleanup) = &state.closing {
                     (Some(cleanup.clone()), None)
@@ -332,9 +425,9 @@ impl CallContext {
                 let driver = CleanupDriver {
                     inner: ContextRef::downgrade(&self.inner),
                     pending: FuturesUnordered::new(),
-                    failed: false,
+                    result: Ok(()),
                 };
-                let cleanup: BoxFuture<'static, Result<(), CleanupFailed>> = Box::pin(driver);
+                let cleanup: CleanupFuture = Box::pin(driver);
                 let cleanup = cleanup.shared();
                 state.closing = Some(cleanup.clone());
                 Some(cleanup)
@@ -657,7 +750,7 @@ mod retention_tests {
             assert_eq!((one, two), (Ok(()), Ok(())));
         });
         let state = context.inner.state.lock();
-        assert_eq!(state.closed, Some(Ok(())));
+        assert!(matches!(state.closed, Some(Ok(()))));
         assert!(state.notification.is_none());
         assert!(state.closing.is_none());
         assert_eq!(Arc::strong_count(&token.state), 2);
@@ -1280,14 +1373,14 @@ mod lazy_pending_cancel_tests {
 
 struct CleanupDriver {
     inner: Weak<Inner>,
-    pending: FuturesUnordered<BoxFuture<'static, bool>>,
-    failed: bool,
+    pending: FuturesUnordered<CleanupFuture>,
+    result: Result<(), CleanupFailure>,
 }
 impl Future for CleanupDriver {
-    type Output = Result<(), CleanupFailed>;
+    type Output = Result<(), CleanupFailure>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let Some(inner) = self.inner.upgrade() else {
-            return Poll::Ready(Err(CleanupFailed));
+            return Poll::Ready(Err(CleanupFailure::ExecutorStopped));
         };
         let context = CallContext { inner };
         let _scope = Scope::enter(&context);
@@ -1299,17 +1392,23 @@ impl Future for CleanupDriver {
                 // cannot prevent other registered releases from completing.
                 self.pending.push(Box::pin(async move {
                     let mut future = Some(future);
-                    let panicked = AssertUnwindSafe(future.as_mut().unwrap())
+                    let result = AssertUnwindSafe(future.as_mut().unwrap())
                         .catch_unwind()
-                        .await
-                        .is_err();
+                        .await;
                     let drop_panicked =
                         catch_unwind(AssertUnwindSafe(|| drop(future.take()))).is_err();
-                    panicked || drop_panicked
+                    match result {
+                        Ok(value) if !drop_panicked => value,
+                        _ => Err(CleanupFailure::Panicked),
+                    }
                 }));
             }
             match self.pending.poll_next_unpin(cx) {
-                Poll::Ready(Some(failed)) => self.failed |= failed,
+                Poll::Ready(Some(result)) => {
+                    if self.result.is_ok() || matches!(result, Err(CleanupFailure::Panicked)) {
+                        self.result = result;
+                    }
+                }
                 Poll::Pending => {
                     if context.inner.state.lock().cleanup.is_empty() {
                         return Poll::Pending;
@@ -1320,13 +1419,8 @@ impl Future for CleanupDriver {
                     if !state.cleanup.is_empty() {
                         continue;
                     }
-                    let result = if self.failed {
-                        Err(CleanupFailed)
-                    } else {
-                        Ok(())
-                    };
-                    state.closed = Some(result);
-                    return Poll::Ready(result);
+                    state.closed = Some(self.result.clone());
+                    return Poll::Ready(self.result.clone());
                 }
             }
         }
@@ -1475,7 +1569,7 @@ impl<F: Future> Future for Run<F> {
         if let Some(panic) = this.panic.take() {
             resume_unwind(panic);
         }
-        if cleanup.is_err() {
+        if matches!(cleanup, Err(CleanupFailure::Panicked)) {
             panic!("a registered call cleanup panicked");
         }
         Poll::Ready(this.result.take().unwrap())

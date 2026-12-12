@@ -1,4 +1,4 @@
-//! Standalone Rust actor smoke fixture. Raw status exports keep this independent
+//! Standalone Rust task and actor smoke fixture. Raw status exports keep this independent
 //! of the business FFI harness (which is exercised by the integration owner).
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[cfg(target_arch = "wasm32")]
@@ -11,7 +11,8 @@ mod wasm {
         time::Duration,
     };
     use uniffi_core::async_runtime::{
-        actor::*, current_context, BoxFuture, CallContext, CancellationToken, LocalExecutor,
+        actor::*, current_context, enter_runtime, spawn, BoxFuture, CallContext, CancellationToken,
+        CleanupFailure, LocalExecutor, TaskError,
     };
     static STATUS: AtomicU32 = AtomicU32::new(0);
     struct State(Rc<Cell<u32>>);
@@ -55,7 +56,60 @@ mod wasm {
             })
         }
     }
+    async fn task_smoke() {
+        #[derive(Debug)]
+        struct MissingAck(Rc<Cell<u32>>);
+        impl std::fmt::Display for MissingAck {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("missing acknowledgement")
+            }
+        }
+        impl std::error::Error for MissingAck {}
+
+        let local = Rc::new(Cell::new(0));
+        let released = local.clone();
+        let (started, ready) = oneshot::channel();
+        let (release, gate) = oneshot::channel();
+        let task = enter_runtime(|| {
+            spawn(async move {
+                current_context()
+                    .unwrap()
+                    .defer_cleanup_result(async move {
+                        gate.await.unwrap();
+                        released.set(42);
+                        Err(MissingAck(released))
+                    })
+                    .unwrap();
+                started.send(()).unwrap();
+                std::future::pending::<Rc<u32>>().await
+            })
+        });
+        let token = task.cancellation_token().drop_guard().disarm();
+        let shared = task.shared();
+        let mut observer = Box::pin(shared.wait());
+        assert!(poll!(&mut observer).is_pending());
+        drop(observer);
+        ready.await.unwrap();
+        assert!(!token.is_cancelled());
+        drop(token.drop_guard());
+        assert!(shared.completed().is_none());
+        release.send(()).unwrap();
+        let (first, second) = futures::join!(shared.wait(), shared.wait());
+        for outcome in [first, second] {
+            assert_eq!(outcome.business, Err(TaskError::Cancelled));
+            let Err(CleanupFailure::Reported(error)) = outcome.cleanup else {
+                panic!("expected an application cleanup failure");
+            };
+            assert!(Rc::ptr_eq(
+                &local,
+                &error.downcast_ref::<MissingAck>().unwrap().0
+            ));
+        }
+        assert_eq!(local.get(), 42);
+    }
+
     async fn smoke() {
+        task_smoke().await;
         let (owner, address) = start(State(Rc::new(Cell::new(0))), 2).unwrap();
         assert_eq!(*address.ask(Add(Rc::new(3))).await.unwrap(), 3);
         let context = CallContext::new(CancellationToken::new());
