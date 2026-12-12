@@ -1,4 +1,4 @@
-use super::{BoxFuture, SendOutsideWasm, SyncOutsideWasm};
+use super::{BoxFuture, SendOutsideWasm};
 use futures_channel::oneshot;
 use futures_util::{
     future::Shared, stream::FuturesUnordered, task::AtomicWaker, FutureExt, StreamExt,
@@ -157,12 +157,9 @@ pub struct CleanupFailed;
 /// observers share the original error, including its concrete type and source.
 #[derive(Debug, Clone)]
 pub enum CleanupFailure {
-    /// A release returned an application error.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// A shareable application error. A local cleanup future may capture
+    /// instance-local state, but its report must not make TaskHandle<()> !Send.
     Reported(Arc<dyn std::error::Error + Send + Sync>),
-    /// A release returned an instance-local application error.
-    #[cfg(target_arch = "wasm32")]
-    Reported(std::rc::Rc<dyn std::error::Error>),
     /// A cleanup future or its destructor unwound.
     Panicked,
     /// The executor stopped before it could confirm cleanup.
@@ -328,10 +325,10 @@ impl CallContext {
     pub fn defer_cleanup_result<F, E>(&self, future: F) -> Result<(), CleanupClosed>
     where
         F: Future<Output = Result<(), E>> + SendOutsideWasm + 'static,
-        E: std::error::Error + SendOutsideWasm + SyncOutsideWasm + 'static,
+        E: std::error::Error + Send + Sync + 'static,
     {
         self.register_cleanup(Box::pin(future.map(|result| {
-            result.map_err(|error| CleanupFailure::Reported(ContextRef::new(error)))
+            result.map_err(|error| CleanupFailure::Reported(Arc::new(error)))
         })))
     }
     fn register_cleanup(&self, future: CleanupFuture) -> Result<(), CleanupClosed> {

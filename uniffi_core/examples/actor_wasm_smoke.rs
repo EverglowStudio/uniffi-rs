@@ -57,8 +57,12 @@ mod wasm {
         }
     }
     async fn task_smoke() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<uniffi_core::async_runtime::TaskHandle<()>>();
+        assert_send_sync::<uniffi_core::async_runtime::SharedTask<()>>();
+
         #[derive(Debug)]
-        struct MissingAck(Rc<Cell<u32>>);
+        struct MissingAck(u32);
         impl std::fmt::Display for MissingAck {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("missing acknowledgement")
@@ -77,7 +81,7 @@ mod wasm {
                     .defer_cleanup_result(async move {
                         gate.await.unwrap();
                         released.set(42);
-                        Err(MissingAck(released))
+                        Err(MissingAck(released.get()))
                     })
                     .unwrap();
                 started.send(()).unwrap();
@@ -100,10 +104,7 @@ mod wasm {
             let Err(CleanupFailure::Reported(error)) = outcome.cleanup else {
                 panic!("expected an application cleanup failure");
             };
-            assert!(Rc::ptr_eq(
-                &local,
-                &error.downcast_ref::<MissingAck>().unwrap().0
-            ));
+            assert_eq!(error.downcast_ref::<MissingAck>().unwrap().0, 42);
         }
         assert_eq!(local.get(), 42);
     }

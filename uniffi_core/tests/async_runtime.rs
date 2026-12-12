@@ -3,9 +3,11 @@
 use uniffi_core::async_runtime::*;
 
 #[test]
-fn cancellation_token_keeps_send_and_sync_on_all_targets() {
+fn cancellation_and_task_handles_keep_send_and_sync_on_all_targets() {
     fn require_send_sync<T: Send + Sync>() {}
     require_send_sync::<CancellationToken>();
+    require_send_sync::<TaskHandle<()>>();
+    require_send_sync::<SharedTask<()>>();
 }
 
 // These compile on the real wasm32 target, where Rc/RefCell futures are local.

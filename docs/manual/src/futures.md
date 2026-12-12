@@ -76,7 +76,9 @@ returns the token without cancelling it. Neither operation waits for cleanup.
 
 For a release that can fail, register a future returning `Result<(), E>` with
 `CallContext::defer_cleanup_result`. The first reported error remains available
-through `wait_cleanup()` after all releases finish. A cleanup panic takes
+through `wait_cleanup()` after all releases finish. Reports require a `Send + Sync`
+error on every target. The WASM cleanup future may still capture local state
+such as `Rc`. A cleanup panic takes
 precedence on targets that support unwinding. `wait_closed()` keeps its
 drain and panic contract. Use `wait_cleanup()` to check an acknowledgement.
 
