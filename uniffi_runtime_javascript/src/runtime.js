@@ -1474,6 +1474,7 @@ function closeObject(lease, descriptor, args) {
       const results = await Promise.allSettled([cleanup, ...closeObjectStreams(state)]);
       const failed = results.find((result) => result.status === "rejected");
       if (failed) throw failed.reason;
+      return results[0].value;
     }
     finally {
       releaseObjectCall(state);
@@ -1484,8 +1485,10 @@ function closeObject(lease, descriptor, args) {
   });
   // Owned resource cleanup belongs to its owner. A subsequent child.close()
   // observes that same completion, including failure, even after its release.
-  inheritObjectClose(state, state.closePromise);
-  state.closePromise.catch(() => {});
+  // A child can join cleanup but must never receive its parent's report.
+  const completion = descriptor.returnType ? state.closePromise.then(() => {}) : state.closePromise;
+  completion.catch(() => {});
+  inheritObjectClose(state, completion);
   return state.closePromise;
 }
 

@@ -1160,7 +1160,9 @@ fn render_object_classes(model: &Model<'_>) -> String {
             };
             let call = format!("__invokeObject{}(this, __objectSession(this), (): ArkValue => __objectHandle(this, __objectSession(this)){call_args})", operation.id.index());
             if model.ast.lifecycle.close_methods.get(&ty.id) == Some(&operation.id) {
-                out.push_str(&format!("    return __closeObject(this, (session: BackendSession, handle: ArkValue): Promise<void> => __invokeObject{}(this, session, (): ArkValue => handle));\n  }}\n", operation.id.index()));
+                let result = operation_return_type(model, operation);
+                let reports = operation.return_type.is_some();
+                out.push_str(&format!("    return __closeObject(this, {reports}, (session: BackendSession, handle: ArkValue): {result} => __invokeObject{}(this, session, (): ArkValue => handle));\n  }}\n", operation.id.index()));
             } else if model.ast.lifecycle.owned_methods.contains(&operation.id) {
                 let return_type =
                     render_type_name(model, operation.return_type.as_ref().expect("owned return"));
@@ -1682,7 +1684,11 @@ class ArkOutputStream<T> implements UniFfiStream<T>, ArkStreamLifecycle {
   private ensureStarted(): Promise<ArkValue> {
     if (this.startPromise !== null) return this.startPromise;
     this.phase = "starting";
-    this.startPromise = Promise.resolve().then((): Promise<ArkValue> | ArkValue => this.spec.start()).then((handle: ArkValue): ArkValue => {
+    // Enter the factory before session teardown. A reentrant close joins
+    // this promise in its queued cleanup, after assignment has completed.
+    this.startPromise = new Promise<ArkValue>((resolve, reject): void => {
+      try { resolve(this.spec.start()); } catch (error) { reject(error as Error); }
+    }).then((handle: ArkValue): ArkValue => {
       if (this.detached) throw __environmentDestroyed();
       this.handle = handle;
       if (this.phase === "starting") this.phase = "active";
@@ -1770,7 +1776,7 @@ class ArkObjectState {
   active: number = 0;
   releaseRequested: boolean = false;
   closing: boolean = false;
-  closePromise: Promise<void> | null = null;
+  closePromise: Promise<Object | null | void> | null = null;
   owner: ArkObjectState | null = null;
   readonly children: Set<ArkObjectState> = new Set<ArkObjectState>();
   readonly streams: Set<ArkStreamLifecycle> = new Set<ArkStreamLifecycle>();
@@ -1864,24 +1870,30 @@ function __inheritObjectClose(state: ArkObjectState, completion: Promise<void>):
     __inheritObjectClose(child, completion);
   }
 }
-function __closeObject(value: Object, cleanup: (session: BackendSession, handle: ArkValue) => Promise<void>): Promise<void> {
+function __closeObject<T extends Object | null | void>(value: Object, reports: boolean, cleanup: (session: BackendSession, handle: ArkValue) => Promise<T>): Promise<T> {
   const state: ArkObjectState = __objectState(value);
-  if (state.closePromise !== null) return state.closePromise;
+  // Each class has a single configured close signature. Owned children
+  // joining a parent close are validated to return void.
+  if (state.closePromise !== null) return state.closePromise as Promise<T>;
   __assertObjectOpen(state);
   state.closing = true;
   state.active += 1;
-  state.closePromise = Promise.resolve().then(async (): Promise<void> => {
+  const closing = Promise.resolve().then(async (): Promise<T> => {
     try {
       const errors: Array<Error> = [];
-      const pending: Array<Promise<void>> = [cleanup(state.session, state.handle), __closeObjectStreams(state)];
+      const result = cleanup(state.session, state.handle);
+      const pending: Array<Promise<void>> = [result.then((): void => undefined), __closeObjectStreams(state)];
       await Promise.all(pending.map((promise: Promise<void>): Promise<void> => promise.catch((error: Error): void => { errors.push(error); })));
       if (errors.length > 0) throw errors[0];
+      return await result;
     }
     finally { __releaseObjectCall(state); await __awaitObjectIdle(state); __releaseObjectState(state); __objectServices.delete(value); }
   });
-  __inheritObjectClose(state, state.closePromise);
-  state.closePromise.catch((): void => undefined);
-  return state.closePromise;
+  state.closePromise = closing;
+  const completion: Promise<void> = reports ? closing.then((): void => undefined) : closing as Promise<void>;
+  __inheritObjectClose(state, completion);
+  completion.catch((): void => undefined);
+  return closing;
 }
 function __trackOwnedStream(value: Object, stream: ArkStreamLifecycle): void { __objectState(value).streams.add(stream); }
 function __untrackOwnedStream(value: Object, stream: ArkStreamLifecycle): void { __objectState(value).streams.delete(stream); }

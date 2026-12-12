@@ -4,11 +4,14 @@ const business = require('./out/Index.js');
 const fixture = require('./fixture.json');
 const ids = fixture.operations;
 const streams = fixture.streams;
-function snapshotStep(revision) {
+function snapshot(revision) {
   const record = new platform.ArkRecord();
   record.set('revision', revision);
   record.set('title', 'page-' + revision);
-  return new platform.ArkItemStep(record);
+  return record;
+}
+function snapshotStep(revision) {
+  return new platform.ArkItemStep(snapshot(revision));
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => { let resolve, reject; const promise = new Promise((done, fail) => { resolve = done; reject = fail; }); return {promise, resolve, reject}; };
@@ -40,6 +43,7 @@ const backend = {
     if (id === ids['Client.close'] || id === ids['View.close']) {
       closingHandles.push(args[0]); await gate.promise;
       if (fail) throw new platform.UniffiError('CleanupProbe', 'cleanup failed');
+      if (id === ids['Client.close']) return new platform.ArkValueResult(snapshot(9));
       return new platform.ArkValueResult(null);
     }
     throw Error(`unexpected async ${id}`);
@@ -86,13 +90,16 @@ const session = new platform.BackendSession(backend, undefined, {callControl:fix
   const controller = new platform.CallController(); controller.abort();
   const closing = client.close({signal:controller.signal});
   assert.equal(closing, client.close());
-  assert.equal(closing, sibling.close());
+  const childClosing = sibling.close();
   assert.throws(() => service.name(), {errorName:'UniffiObjectClosed'});
   gate.resolve(); await tick();
   assert.ok(!releases.includes(busyHandle), 'in-flight service reference remains pinned');
   streamFactory.resolve(); await late;
   work.get(busyHandle).resolve(); assert.equal(await pending, 'finished'); await closing;
-  assert.equal(sibling.close(), closing, 'close after owner release is still idempotent');
+  assert.deepEqual(await closing, {revision:9, title:'page-9'});
+  assert.equal(await client.close(), await closing);
+  assert.equal(sibling.close(), childClosing, 'close after owner release is still idempotent');
+  assert.equal(await childClosing, undefined, 'unit cleanup does not expose the parent report');
   assert.throws(() => sibling.snapshot(), {errorName:'UniffiObjectClosed'});
   assert.ok(streamReleases.includes(eventsHandle));
   assert.ok(streamCancels.includes(9001)); assert.ok(streamReleases.includes(9001));
@@ -102,7 +109,7 @@ const session = new platform.BackendSession(backend, undefined, {callControl:fix
   fail = true;
   const failure = other.close();
   await assert.rejects(failure, {errorName:'CleanupProbe'});
-  assert.equal(failedView.close(), failure);
+  assert.equal(failedView.close(), failedView.close());
   await assert.rejects(failedView.close(), {errorName:'CleanupProbe'});
   assert.equal(session.objects.size, 0);
   assert.equal(new Set(releases).size, releases.length, 'all references release exactly once');
@@ -134,7 +141,7 @@ const session = new platform.BackendSession(backend, undefined, {callControl:fix
       },
       async invokeAsync(id,args) {
         if(id===fixture.construct) return new platform.ArkValueResult(handle++);
-        if(id===ids['Client.close']) { await native.promise; return new platform.ArkValueResult(null); }
+        if(id===ids['Client.close']) { await native.promise; return new platform.ArkValueResult(snapshot(9)); }
         if(id===streams.events.next) {
           const count=(pulls.get(args[0])??0)+1; pulls.set(args[0],count);
           return new platform.ArkValueResult(count===1 ? snapshotStep(7) : await raw.promise);
@@ -206,7 +213,7 @@ const session = new platform.BackendSession(backend, undefined, {callControl:fix
       },
       async invokeAsync(id,args) {
         if(id===fixture.construct)return new platform.ArkValueResult(1);
-        if(id===ids['Client.close'])return new platform.ArkValueResult(null);
+        if(id===ids['Client.close'])return new platform.ArkValueResult(snapshot(9));
         assert.equal(id,streams.lateEvents.start);
         await cleanup.promise;assert.ok(cancelled.has(args.at(-1)));
         return new platform.ArkErrorResult({errorName:'UniffiCancelled',message:'factory cancelled',variant:null,data:null});

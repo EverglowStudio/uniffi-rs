@@ -1029,13 +1029,18 @@ fn render_component_implementation(
             }
             out.push_str("}\n");
             if let Some(close_id) = ast.lifecycle.close_methods.get(&ty.id) {
-                let method = &ast
+                let close = ast
                     .operations
                     .iter()
                     .find(|op| op.id == *close_id)
-                    .expect("close operation")
-                    .name;
-                out.push_str(&format!("if (Symbol.asyncDispose) Object.defineProperty({class_name}.prototype, Symbol.asyncDispose, {{ value: {class_name}.prototype.{method} }});\n"));
+                    .expect("close operation");
+                let method = &close.name;
+                let dispose = if close.return_type.is_some() {
+                    format!("async function() {{ await this.{method}(); }}")
+                } else {
+                    format!("{class_name}.prototype.{method}")
+                };
+                out.push_str(&format!("if (Symbol.asyncDispose) Object.defineProperty({class_name}.prototype, Symbol.asyncDispose, {{ value: {dispose} }});\n"));
             }
             out.push_str(&format!(
                 "__objectClasses[{}] = {{ typeName: \"{}\", typeKey: \"{}\", public: {}, publicClass: {}, resource: {} }};\n",

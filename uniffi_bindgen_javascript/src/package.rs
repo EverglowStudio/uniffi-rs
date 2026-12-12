@@ -1111,7 +1111,7 @@ wasmPlatformExports = ["PlatformStorage"]
                 Service service();
                 Service conversation(string id);
                 View view();
-                [Async] void close();
+                [Async] Snapshot close();
             };
             "#,
             "lifecycle",
@@ -1266,7 +1266,7 @@ export function __uniffi_backend_factory() {{ return {{
     if(callControl.operations.includes(id)) calls.push(args.at(-1));
     if(id==={construct}) return 10;
     if(id==={late_events}) return new Promise(resolve => {{ resolveLateFactory = resolve; }});
-    if(id==={close}) {{ resources++; return null; }} throw Error("unexpected async "+id);
+    if(id==={close}) {{ resources++; return {{ revision: 9, title: "drained" }}; }} throw Error("unexpected async "+id);
   }},
   cancelOutputStream(handle) {{ if(handle!==9001) throw Error("unexpected stream "+handle); streamCancels++; return Promise.reject(cleanupFailure); }},
   releaseOutputStream() {{ streamReleases++; }},
@@ -1324,8 +1324,13 @@ if (process.argv[2]==='fail') {{
   const service=client.service(); for(let i=0;i<100;i++) assert.equal(client.service(),service);
   assert.equal(service.name(),'service');
   assert.equal('dispose' in client,false); assert.equal(Symbol.dispose in client,false);
-  const closing=client.close(); assert.equal(closing,client.close()); assert.equal(closing,client[Symbol.asyncDispose]());
-  await closing; assert.equal(glue.resources,1); assert.equal(glue.releases,2); assert.equal(glue.closes,0);
+  const aborted = new AbortController(); aborted.abort();
+  const closing=client.close({{signal:aborted.signal}}); assert.equal(closing,client.close());
+  const report=await closing;
+  assert.deepEqual(report, {{revision:9, title:'drained'}});
+  assert.equal(await client.close(), report);
+  assert.equal(await client[Symbol.asyncDispose](), undefined);
+  assert.equal(glue.resources,1); assert.equal(glue.releases,2); assert.equal(glue.closes,0);
   assert.deepEqual(glue.controls,[["create"]]); assert.deepEqual(glue.calls,[1,2]);
   assert.throws(()=>client.service(),{{errorName:'UniffiObjectClosed'}});
   await platform.close(); assert.equal(glue.closes,1);
@@ -1355,6 +1360,7 @@ import {{ session }} from './browser/index.js';
 // @ts-expect-error factories are internal
 import {{ createNamespace }} from './components/lifecycle/index.js';
 const client = await lifecycle.Client.{constructor}();
+const revision: number = (await client.close()).revision;
 await client[Symbol.asyncDispose]();
 // @ts-expect-error resources expose close, not dispose
 client.dispose();
@@ -1405,6 +1411,7 @@ import type { Client, Snapshot, UniFfiStream } from "./Index";
 declare const owner: Client;
 const events: UniFfiStream<Snapshot> = owner.events();
 const late: Promise<UniFfiStream<Snapshot>> = owner.lateEvents();
+const closing: Promise<Snapshot> = owner.close();
 // @ts-expect-error owner-only cleanup must not leak to callers
 owner.events().closeFromOwner();
 "#,
