@@ -2208,7 +2208,7 @@ fn render_temporal_helpers(flavor: NativeFlavor) -> Result<String> {
         // Callback result carriers can cross to a Rust worker. Copy bytes on
         // the JS thread during FromNapiValue, before sending the carrier; a
         // napi Uint8Array itself retains JS-mutable memory and must not cross.
-        #[derive(Clone, Debug)]
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
         pub struct __UniffiNapiBytes(Vec<u8>);
 
         impl TypeName for __UniffiNapiBytes {
@@ -3877,13 +3877,13 @@ fn render_callback_proxy_helpers(
 /// so the error must be entirely Rust-owned; lowering a Rust error to a
 /// string/backend descriptor would lose its canonical variant and payload.
 fn declared_error_data_expr(
-    package: &NormalizedPackage,
     flavor: NativeFlavor,
+    pending: &mut BTreeSet<TypeId>,
     binding: &RustValueBinding,
     expression: TokenStream,
 ) -> Result<TokenStream> {
     if let Some(inner) = binding.unboxed() {
-        let value = declared_error_data_expr(package, flavor, &inner, quote!(__uniffi_unboxed))?;
+        let value = declared_error_data_expr(flavor, pending, &inner, quote!(__uniffi_unboxed))?;
         return Ok(quote!({
             let __uniffi_boxed = #expression;
             let __uniffi_unboxed = *__uniffi_boxed;
@@ -3892,8 +3892,8 @@ fn declared_error_data_expr(
     }
     let engine_crate = engine_crate_path(flavor);
     let error_data = quote!(#engine_crate::ErrorData);
-    let recurse = |binding: &RustValueBinding, expression: TokenStream| {
-        declared_error_data_expr(package, flavor, binding, expression)
+    let mut recurse = |binding: &RustValueBinding, expression: TokenStream| {
+        declared_error_data_expr(flavor, pending, binding, expression)
     };
     match &binding.conversion {
         ConversionRecipe::Identity => match &binding.rust_type {
@@ -4030,15 +4030,46 @@ fn declared_error_data_expr(
             };
             recurse(&inner_binding, expression)
         }
-        ConversionRecipe::Record(id) => {
-            let named = package
-                .rust
-                .named_type(*id)
-                .ok_or_else(|| anyhow!("missing error payload record {}", id.index()))?;
-            let core = rust_path(&named.rust_path)?;
-            let uniffi_js_engine_schema::RustNamedTypeKind::Record { fields } = &named.kind else {
-                bail!("named type {} is not a record", id.index());
-            };
+        ConversionRecipe::Record(id) | ConversionRecipe::Enum(id) | ConversionRecipe::Error(id) => {
+            pending.insert(*id);
+            let helper = declared_error_data_ident(*id);
+            Ok(quote!(#helper(#expression)))
+        }
+        // Resource/callback values are not valid declared error payloads.
+        // Keep the generated mapper total and owned if a malformed plan gets
+        // this far, without exposing handles or JS values in the envelope.
+        ConversionRecipe::Object(_)
+        | ConversionRecipe::Callback(_)
+        | ConversionRecipe::InputStream { .. }
+        | ConversionRecipe::OutputStream { .. }
+        | ConversionRecipe::StreamStep { .. } => {
+            Ok(quote!({ let _ = #expression; #error_data::Null }))
+        }
+    }
+}
+
+fn declared_error_data_ident(id: TypeId) -> Ident {
+    rust_ident(&format!("__uniffi_error_data_type_{}", id.index()))
+}
+
+fn declared_error_data_helper(
+    package: &NormalizedPackage,
+    flavor: NativeFlavor,
+    id: TypeId,
+    pending: &mut BTreeSet<TypeId>,
+) -> Result<TokenStream> {
+    let named = package
+        .rust
+        .named_type(id)
+        .ok_or_else(|| anyhow!("missing error payload type {}", id.index()))?;
+    let core = rust_path(&named.rust_path)?;
+    let engine_crate = engine_crate_path(flavor);
+    let error_data = quote!(#engine_crate::ErrorData);
+    let mut recurse = |binding: &RustValueBinding, expression: TokenStream| {
+        declared_error_data_expr(flavor, pending, binding, expression)
+    };
+    let body = match &named.kind {
+        RustNamedTypeKind::Record { fields } => {
             let names = fields
                 .iter()
                 .map(|field| rust_ident(&field.rust_name))
@@ -4054,34 +4085,24 @@ fn declared_error_data_expr(
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Ok(quote!({
-                let #core { #(#names),* } = #expression;
+            quote! {
+                let #core { #(#names),* } = value;
                 let mut __uniffi_fields = ::std::collections::BTreeMap::new();
                 #(#entries)*
                 #error_data::Record(__uniffi_fields)
-            }))
+            }
         }
-        ConversionRecipe::Enum(id) | ConversionRecipe::Error(id) => {
-            let named = package
-                .rust
-                .named_type(*id)
-                .ok_or_else(|| anyhow!("missing error payload enum {}", id.index()))?;
-            let core = rust_path(&named.rust_path)?;
-            let variants = match &named.kind {
-                uniffi_js_engine_schema::RustNamedTypeKind::Enum { variants }
-                | uniffi_js_engine_schema::RustNamedTypeKind::Error { variants } => variants,
-                _ => bail!("named type {} is not an enum/error", id.index()),
-            };
+        RustNamedTypeKind::Enum { variants } | RustNamedTypeKind::Error { variants } => {
             let arms = variants
                 .iter()
                 .map(|variant| {
                     let rust_variant = rust_ident(&variant.rust_name);
                     let public = &variant.public_name;
                     match &variant.payload {
-                        uniffi_js_engine_schema::RustVariantPayload::Unit => Ok(quote! {
+                        RustVariantPayload::Unit => Ok(quote! {
                             #core::#rust_variant => #error_data::String(#public.to_owned())
                         }),
-                        uniffi_js_engine_schema::RustVariantPayload::Named(fields) => {
+                        RustVariantPayload::Named(fields) => {
                             let names = fields
                                 .iter()
                                 .map(|field| rust_ident(&field.rust_name))
@@ -4106,7 +4127,7 @@ fn declared_error_data_expr(
                                 }
                             })
                         }
-                        uniffi_js_engine_schema::RustVariantPayload::Tuple(fields) => {
+                        RustVariantPayload::Tuple(fields) => {
                             let names = fields
                                 .iter()
                                 .enumerate()
@@ -4135,19 +4156,16 @@ fn declared_error_data_expr(
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Ok(quote!(match #expression { #(#arms),* }))
+            quote!(match value { #(#arms),* })
         }
-        // Resource/callback values are not valid declared error payloads.
-        // Keep the generated mapper total and owned if a malformed plan gets
-        // this far, without exposing handles or JS values in the envelope.
-        ConversionRecipe::Object(_)
-        | ConversionRecipe::Callback(_)
-        | ConversionRecipe::InputStream { .. }
-        | ConversionRecipe::OutputStream { .. }
-        | ConversionRecipe::StreamStep { .. } => {
-            Ok(quote!({ let _ = #expression; #error_data::Null }))
+        _ => bail!("named type {} is not a record, enum or error", id.index()),
+    };
+    let helper = declared_error_data_ident(id);
+    Ok(quote! {
+        fn #helper(value: #core) -> #error_data {
+            #body
         }
-    }
+    })
 }
 
 fn render_operation_helpers_for(
@@ -4189,6 +4207,20 @@ fn render_operation_helpers_for(
             }
         });
     }
+    // Emit each reachable named converter once. Recursive fields call it
+    // at runtime, so the size of the generated code depends only on the schema.
+    let mut pending: BTreeSet<_> = operations.iter().filter_map(|op| op.throws).collect();
+    let mut emitted = BTreeSet::new();
+    while let Some(id) = pending.pop_first() {
+        if emitted.insert(id) {
+            source.extend(declared_error_data_helper(
+                package,
+                flavor,
+                id,
+                &mut pending,
+            )?);
+        }
+    }
     for operation in operations {
         if let Some(error_id) = operation.throws {
             let error_type = package
@@ -4197,16 +4229,7 @@ fn render_operation_helpers_for(
                 .ok_or_else(|| anyhow!("missing error type {}", error_id.index()))?;
             let error_path = rust_path(&error_type.rust_path)?;
             let error_name = ident_for_helper(operation.operation_id.index(), "error", "error");
-            let error_variant = declared_error_data_expr(
-                package,
-                flavor,
-                &RustValueBinding {
-                    rust_type: RustType::Path(error_type.rust_path.clone()),
-                    carrier: RustCarrier::LocalAdapter,
-                    conversion: ConversionRecipe::Error(error_id),
-                },
-                quote!(value),
-            )?;
+            let error_data = declared_error_data_ident(error_id);
             let engine_crate = engine_crate_path(flavor);
             let error_display_name = error_type
                 .rust_path
@@ -4216,7 +4239,7 @@ fn render_operation_helpers_for(
                 .unwrap_or_else(|| "DeclaredError".to_owned());
             source.extend(quote! {
                 fn #error_name(value: #error_path) -> #error_descriptor {
-                    let __uniffi_data = #error_variant;
+                    let __uniffi_data = #error_data(value);
                     let __uniffi_variant = match &__uniffi_data {
                         #engine_crate::ErrorData::String(value) => Some(value.clone()),
                         #engine_crate::ErrorData::Record(fields) => fields.get("tag").and_then(|value| match value {
@@ -6459,10 +6482,14 @@ fn wasm_type(ty: &RustType) -> Result<wasm_bindgen_uniffi_engine::WasmRustType> 
 }
 
 fn wasm_carrier(binding: &RustValueBinding) -> wasm_bindgen_uniffi_engine::WasmCarrier {
+    use wasm_bindgen_uniffi_engine::WasmCarrier as C;
+    // Optional values use JS null even when the inner carrier is a byte vector.
+    if matches!(binding.conversion, ConversionRecipe::Optional(_)) {
+        return C::JsValue;
+    }
     if let Some(inner) = binding.unboxed() {
         return wasm_carrier(&inner);
     }
-    use wasm_bindgen_uniffi_engine::WasmCarrier as C;
     match binding.carrier {
         RustCarrier::BigInt => match binding.rust_type {
             RustType::Scalar(ScalarType::I64) => C::I64,
@@ -8999,6 +9026,86 @@ namespace callback_errors {
                 harmony.to_token_stream().to_string(),
                 "napi_ohos :: bindgen_prelude :: BigInt"
             );
+        }
+    }
+
+    #[test]
+    fn native_recursive_error_payloads_share_named_converters() {
+        let mut ci = ComponentInterface::from_webidl(
+            r#"
+            dictionary Node { sequence<Node> children; };
+            [Error] interface Failure { Bad(Node node); };
+            namespace recursive_errors {
+                [Throws=Failure] void fail();
+                [Throws=Failure] void fail_again();
+            };
+            "#,
+            "recursive_errors",
+        )
+        .unwrap();
+        ci.derive_ffi_funcs().unwrap();
+        let package = normalize(BindingInput::new(&[Component {
+            ci,
+            config: JsConfig::default(),
+        }]))
+        .unwrap();
+        let source =
+            render_operation_helpers_for(&package, NativeFlavor::Node, EngineKind::Napi).unwrap();
+        let helpers = syn::parse_file(&source).unwrap();
+        for named in package.rust.named_types() {
+            let name = declared_error_data_ident(named.id);
+            let mut definitions = helpers.items.iter().filter(
+                |item| matches!(item, syn::Item::Fn(function) if function.sig.ident == name),
+            );
+            assert!(definitions.next().is_some(), "missing {name}");
+            assert!(definitions.next().is_none(), "duplicate {name}");
+        }
+    }
+
+    #[test]
+    fn wasm_optional_boxed_bytes_use_a_nullable_carrier() {
+        use wasm_bindgen_uniffi_engine::WasmCarrier;
+        let bytes = RustValueBinding {
+            rust_type: RustType::Boxed(Box::new(RustType::Scalar(ScalarType::Bytes))),
+            carrier: RustCarrier::Bytes,
+            conversion: ConversionRecipe::Bytes,
+        };
+        assert_eq!(wasm_carrier(&bytes), WasmCarrier::Bytes);
+        let optional = RustValueBinding {
+            rust_type: RustType::Option(Box::new(bytes.rust_type)),
+            carrier: bytes.carrier,
+            conversion: ConversionRecipe::Optional(Box::new(bytes.conversion)),
+        };
+        assert_eq!(wasm_carrier(&optional), WasmCarrier::JsValue);
+    }
+
+    #[test]
+    fn native_boxed_byte_set_carriers_derive_value_equality_and_hashing() {
+        let source = render_temporal_helpers(NativeFlavor::Node).unwrap();
+        let helpers = syn::parse_file(&source).unwrap();
+        for name in ["__UniffiNapiBox", "__UniffiNapiBytes"] {
+            let carrier = helpers
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    syn::Item::Struct(item) if item.ident == name => Some(item),
+                    _ => None,
+                })
+                .unwrap();
+            let mut derived = BTreeSet::new();
+            for attr in carrier.attrs.iter().filter(|a| a.path().is_ident("derive")) {
+                attr.parse_nested_meta(|meta| {
+                    derived.insert(meta.path.get_ident().unwrap().to_string());
+                    Ok(())
+                })
+                .unwrap();
+            }
+            for required in ["PartialEq", "Eq", "Hash"] {
+                assert!(
+                    derived.contains(required),
+                    "{name} must implement {required}"
+                );
+            }
         }
     }
 

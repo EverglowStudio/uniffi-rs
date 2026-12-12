@@ -563,6 +563,34 @@ pub struct MatrixNode {
     pub next: Option<Box<MatrixNode>>,
 }
 
+#[derive(Debug, uniffi::Error)]
+pub enum Failure {
+    Bad { node: MatrixNode },
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("bad node")
+    }
+}
+
+impl std::error::Error for Failure {}
+
+#[uniffi::export]
+pub fn fail_node(node: MatrixNode) -> Result<(), Failure> {
+    Err(Failure::Bad { node })
+}
+
+#[uniffi::export]
+pub fn roundtrip_boxed_bytes(value: Option<Box<Vec<u8>>>) -> Option<Box<Vec<u8>>> {
+    value
+}
+
+#[uniffi::export]
+pub fn roundtrip_boxed_byte_members(members: HashSet<Box<Vec<u8>>>) -> HashSet<Box<Vec<u8>>> {
+    members
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct MatrixBoxedContainers {
     pub predicates: Vec<Box<MatrixPredicate>>,
@@ -1002,6 +1030,19 @@ const predicate: MatrixPredicate = api.roundtripBoxedPredicate({
   tag: "Not", operand: { tag: "Value", value: false },
 });
 const node: MatrixNode = api.roundtripBoxedNode({ value: 0, next: null });
+try {
+  api.failNode(node);
+} catch (error) {
+  if (error instanceof api.Failure && error.variant === "Bad") {
+    const payload: MatrixNode = error.data.node;
+    const next: MatrixNode | null = payload.next;
+    // @ts-expect-error a leaf has no next node
+    const child: MatrixNode = error.data.node.next;
+  }
+}
+const bytes: Uint8Array<ArrayBuffer> | null = api.roundtripBoxedBytes(new Uint8Array([255]));
+api.roundtripBoxedBytes(null);
+const byteMembers: Set<Uint8Array<ArrayBuffer>> = api.roundtripBoxedByteMembers(new Set([new Uint8Array()]));
 const result = api.roundtripBoxedContainers({
   predicates: [predicate], nodes: new Map([["child", node.next]]),
   values: [0, null], weights: new Map([["a", 1]]), members: new Set([2]),
@@ -1045,7 +1086,7 @@ pub fn runtime_matrix_driver(
     non_send_assertions: &str,
 ) -> String {
     const TEMPLATE: &str = r#"
-import { deepStrictEqual } from "node:assert/strict";
+import { deepStrictEqual, throws } from "node:assert/strict";
 import { createRequire } from "node:module";
 import * as root from "__UNIFFI_RUNTIME_MATRIX_PUBLIC_IMPORT__";
 import * as platform from "__UNIFFI_RUNTIME_MATRIX_PLATFORM_IMPORT__";
@@ -1088,7 +1129,24 @@ const node = { value: 7, next: { value: 11, next: null } };
 for (const value of [{ value: 0, next: null }, node]) {
   deepStrictEqual(api.roundtripBoxedNode(value), value,
     "Box<recursive record> input/output preserves Option<Box<Node>> and null");
+  throws(() => api.failNode(value), (error) => {
+    assert(error instanceof api.Failure && error instanceof api.UniffiError,
+      "declared errors retain their public class");
+    deepStrictEqual(error.variant, "Bad");
+    deepStrictEqual(error.data, { tag: "Bad", node: value },
+      "recursive error payload retains the complete node and null tail");
+    return true;
+  });
 }
+const bytes = new Uint8Array([0, 128, 255]);
+for (const value of [null, new Uint8Array(), bytes]) {
+  deepStrictEqual(api.roundtripBoxedBytes(value), value,
+    "optional boxed bytes distinguish null from empty and non-empty views");
+}
+deepStrictEqual(
+  api.roundtripBoxedByteMembers(new Set([bytes, bytes.slice(), new Uint8Array()])),
+  new Set([bytes, new Uint8Array()]),
+  "boxed byte members compare by contents across the native Set boundary");
 const containers = {
   predicates: [predicate, leaf],
   nodes: new Map([["present", node], ["absent", null]]),
