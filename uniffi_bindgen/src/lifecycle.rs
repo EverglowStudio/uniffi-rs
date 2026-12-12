@@ -9,7 +9,61 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::{interface::Type, ComponentInterface, Method};
+use crate::interface::{AsType, Type};
+use crate::pipeline::initial;
+use crate::{ComponentInterface, Method};
+
+// Only serialized fields travel in a cached report. Methods and constructors
+// on a data type may legitimately use resources. An unresolved definition
+// cannot establish that a report is safe to cache.
+fn contains_resource(
+    ci: &ComponentInterface,
+    ty: &Type,
+    visited: &mut BTreeSet<(String, String)>,
+) -> bool {
+    match ty {
+        Type::Object { .. }
+        | Type::CallbackInterface { .. }
+        | Type::InputStream { .. }
+        | Type::Stream { .. } => true,
+        Type::Box { inner_type }
+        | Type::Optional { inner_type }
+        | Type::Sequence { inner_type }
+        | Type::Set { inner_type }
+        | Type::Custom {
+            builtin: inner_type,
+            ..
+        } => contains_resource(ci, inner_type, visited),
+        Type::Map {
+            key_type,
+            value_type,
+        } => contains_resource(ci, key_type, visited) || contains_resource(ci, value_type, visited),
+        Type::Record { name, .. } | Type::Enum { name, .. } => {
+            let owner = ty.crate_name().unwrap();
+            if !visited.insert((owner.to_owned(), name.clone())) {
+                return false;
+            }
+            let component = if owner == ci.crate_name() {
+                ci
+            } else if let Some(component) = ci.find_component_interface(owner) {
+                component
+            } else {
+                return true;
+            };
+            let check =
+                |field: &crate::interface::Field| contains_resource(ci, &field.as_type(), visited);
+            match ty {
+                Type::Record { .. } => component
+                    .get_record_definition(name)
+                    .is_none_or(|rec| rec.fields().iter().any(check)),
+                _ => component
+                    .get_enum_definition(name)
+                    .is_none_or(|en| en.variants().iter().flat_map(|v| v.fields()).any(check)),
+            }
+        }
+        _ => false,
+    }
+}
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -61,17 +115,10 @@ impl LifecycleConfig {
                 bail!("lifecycle close method {name} must be async and take no arguments");
             }
             // A cached result must be safe to share after the wrapper has released its handle.
-            if method.return_type().is_some_and(|ty| {
-                ci.item_contains_object_references(ty)
-                    || ty.iter_types().any(|ty| {
-                        matches!(
-                            ty,
-                            Type::Stream { .. }
-                                | Type::InputStream { .. }
-                                | Type::CallbackInterface { .. }
-                        )
-                    })
-            }) {
+            if method
+                .return_type()
+                .is_some_and(|ty| contains_resource(ci, ty, &mut BTreeSet::new()))
+            {
                 bail!("lifecycle close method {name} must return unit or a data value");
             }
             if method.return_type().is_some() {
@@ -106,33 +153,44 @@ impl LifecycleConfig {
 
     /// The JNI generator uses the initial pipeline IR instead of ComponentInterface.
     /// Run this before its general pipeline applies exclusions or language renames.
-    pub fn validate_initial(&self, namespace: &crate::pipeline::initial::Namespace) -> Result<()> {
-        use crate::pipeline::initial::{Method, Namespace, Type, TypeDefinition};
+    pub fn validate_initial(
+        &self,
+        root: &initial::Root,
+        namespace: &initial::Namespace,
+    ) -> Result<()> {
+        use initial::{Method, Type, TypeDefinition};
         use uniffi_pipeline::Node;
 
         // The initial IR stores named types separately from the fields that use them.
         fn contains_resource(
             node: &impl Node,
-            namespace: &Namespace,
-            visited: &mut BTreeSet<String>,
+            root: &initial::Root,
+            visited: &mut BTreeSet<(String, String)>,
         ) -> bool {
             node.has_descendant(|ty: &Type| match ty {
                 Type::Stream { .. }
                 | Type::InputStream { .. }
                 | Type::Interface { .. }
                 | Type::CallbackInterface { .. } => true,
-                Type::Record { name, .. } | Type::Enum { name, .. }
-                    if ty.namespace() == Some(&namespace.name) && visited.insert(name.clone()) =>
-                {
-                    namespace.type_definitions.iter().any(|def| match def {
-                        TypeDefinition::Record(r) if &r.name == name => {
-                            contains_resource(&r.fields, namespace, visited)
+                Type::Record {
+                    namespace, name, ..
+                }
+                | Type::Enum {
+                    namespace, name, ..
+                } if visited.insert((namespace.clone(), name.clone())) => {
+                    let definition = root
+                        .namespaces
+                        .get(namespace)
+                        .and_then(|ns| ns.type_definitions.iter().find(|def| def.name() == name));
+                    match definition {
+                        Some(TypeDefinition::Record(r)) => {
+                            contains_resource(&r.fields, root, visited)
                         }
-                        TypeDefinition::Enum(e) if &e.name == name => {
-                            contains_resource(&e.variants, namespace, visited)
+                        Some(TypeDefinition::Enum(e)) => {
+                            contains_resource(&e.variants, root, visited)
                         }
-                        _ => false,
-                    })
+                        _ => true,
+                    }
                 }
                 _ => false,
             })
@@ -160,7 +218,7 @@ impl LifecycleConfig {
             if !method.is_async || !method.inputs.is_empty() {
                 bail!("lifecycle close method {name} must be async and take no arguments");
             }
-            if contains_resource(&method.return_type, namespace, &mut BTreeSet::new()) {
+            if contains_resource(&method.return_type, root, &mut BTreeSet::new()) {
                 bail!("lifecycle close method {name} must return unit or a data value");
             }
             if method.return_type.is_some() {
@@ -254,18 +312,97 @@ mod tests {
             };
         "#;
 
-    fn interfaces() -> (ComponentInterface, crate::pipeline::initial::Namespace) {
+    fn interfaces() -> (ComponentInterface, initial::Root) {
         let ci = ComponentInterface::from_webidl(UDL, "lifecycle_test").unwrap();
         let group = uniffi_udl::parse_udl(UDL, "lifecycle_test").unwrap();
-        let mut converter = crate::pipeline::initial::UniffiMetaConverter::default();
+        let mut converter = initial::UniffiMetaConverter::default();
         converter
             .add_metadata_item(uniffi_meta::Metadata::Namespace(group.namespace))
             .unwrap();
         for item in group.items {
             converter.add_metadata_item(item).unwrap();
         }
-        let mut root = converter.try_into_initial_ir().unwrap();
-        (ci, root.namespaces.shift_remove("lifecycle_test").unwrap())
+        (ci, converter.try_into_initial_ir().unwrap())
+    }
+
+    #[test]
+    fn close_reports_check_boxed_and_external_fields_but_not_method_signatures() {
+        use uniffi_meta::Metadata;
+        let mut group = uniffi_udl::parse_udl(UDL, "lifecycle_test").unwrap();
+        let external = uniffi_udl::parse_udl(
+            "namespace reports {}; interface Lease {}; dictionary Report { Lease lease; }; dictionary Plain { boolean ok; };",
+            "reports_crate",
+        ).unwrap();
+        let template = group
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Metadata::Method(m) if m.name == "close_report" => Some(m.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let object = Type::Object {
+            module_path: "lifecycle_test".into(),
+            name: "Client".into(),
+            imp: uniffi_meta::ObjectImpl::Struct,
+        };
+        let mut helper = template.clone();
+        helper.self_name = "Report".into();
+        helper.name = "inspect".into();
+        helper.inputs.push(uniffi_meta::FnParamMetadata::simple(
+            "client",
+            object.clone(),
+        ));
+        helper.return_type = None;
+        group.add_item(Metadata::Method(helper));
+        let report = |name: &str| Type::Record {
+            module_path: "reports_crate".into(),
+            name: name.into(),
+        };
+        for (method, ty) in [
+            ("boxed", object),
+            ("external", report("Report")),
+            ("plain", report("Plain")),
+        ] {
+            let mut method_meta = template.clone();
+            method_meta.name = method.into();
+            method_meta.return_type = Some(Type::Box {
+                inner_type: Box::new(ty),
+            });
+            group.add_item(Metadata::Method(method_meta));
+        }
+        let mut converter = initial::UniffiMetaConverter::default();
+        for component in [&group, &external] {
+            converter
+                .add_metadata_item(Metadata::Namespace(component.namespace.clone()))
+                .unwrap();
+            for item in &component.items {
+                converter.add_metadata_item(item.clone()).unwrap();
+            }
+        }
+        let root = converter.try_into_initial_ir().unwrap();
+        let mut ci = ComponentInterface::from_metadata(group).unwrap();
+        ci.set_all_component_interfaces(vec![ComponentInterface::from_metadata(external).unwrap()]);
+        for (method, valid) in [
+            ("boxed", false),
+            ("external", false),
+            ("plain", true),
+            ("close_report", true),
+        ] {
+            let config = LifecycleConfig {
+                close_methods: [("Client".into(), method.into())].into(),
+                ..Default::default()
+            };
+            for result in [
+                config.validate(&ci),
+                config.validate_initial(&root, &root.namespaces["lifecycle_test"]),
+            ] {
+                assert_eq!(result.is_ok(), valid, "{method}: {result:?}");
+                if let Err(err) = result {
+                    assert!(err.to_string().contains("data value"));
+                }
+            }
+        }
     }
 
     #[test]
@@ -283,9 +420,10 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let (ci, namespace) = interfaces();
+        let (ci, root) = interfaces();
+        let namespace = &root.namespaces["lifecycle_test"];
         config.validate(&ci).unwrap();
-        config.validate_initial(&namespace).unwrap();
+        config.validate_initial(&root, namespace).unwrap();
         assert_eq!(config.close_method("Client"), Some("close"));
         assert!(config.is_cleanup("Client", "async_service"));
         assert!(config.is_cleanup("Client", "close_arg"));
@@ -296,7 +434,8 @@ mod tests {
 
     #[test]
     fn owned_children_with_their_own_close_reports_must_close_independently() {
-        let (ci, namespace) = interfaces();
+        let (ci, root) = interfaces();
+        let namespace = &root.namespaces["lifecycle_test"];
         let mut config = LifecycleConfig {
             close_methods: [
                 ("Client".into(), "close_report".into()),
@@ -306,12 +445,12 @@ mod tests {
             ..Default::default()
         };
         config.validate(&ci).unwrap();
-        config.validate_initial(&namespace).unwrap();
+        config.validate_initial(&root, namespace).unwrap();
         for name in ["Client.service", "Client.async_service"] {
             config.owned_methods = [name.into()].into();
             for error in [
                 config.validate(&ci).unwrap_err(),
-                config.validate_initial(&namespace).unwrap_err(),
+                config.validate_initial(&root, namespace).unwrap_err(),
             ] {
                 let message = error.to_string();
                 assert!(
@@ -324,19 +463,20 @@ mod tests {
             .close_methods
             .insert("Service".into(), "close".into());
         config.validate(&ci).unwrap();
-        config.validate_initial(&namespace).unwrap();
+        config.validate_initial(&root, namespace).unwrap();
     }
 
     #[test]
     fn accepts_close_reports_and_rejects_invalid_lifecycle_methods() {
-        let (ci, namespace) = interfaces();
+        let (ci, root) = interfaces();
+        let namespace = &root.namespaces["lifecycle_test"];
         for method in ["close_value", "close_report", "close_outcome"] {
             let config = LifecycleConfig {
                 close_methods: [("Client".into(), method.into())].into(),
                 ..Default::default()
             };
             config.validate(&ci).unwrap();
-            config.validate_initial(&namespace).unwrap();
+            config.validate_initial(&root, namespace).unwrap();
         }
         for method in [
             "sync_close",
@@ -350,7 +490,10 @@ mod tests {
                 ..Default::default()
             };
             assert!(config.validate(&ci).is_err(), "{method}");
-            assert!(config.validate_initial(&namespace).is_err(), "{method}");
+            assert!(
+                config.validate_initial(&root, namespace).is_err(),
+                "{method}"
+            );
         }
         for name in ["Client.sync_close", "Client.missing", "close"] {
             let config = LifecycleConfig {
@@ -358,7 +501,7 @@ mod tests {
                 ..Default::default()
             };
             assert!(config.validate(&ci).is_err(), "{name}");
-            assert!(config.validate_initial(&namespace).is_err(), "{name}");
+            assert!(config.validate_initial(&root, namespace).is_err(), "{name}");
         }
         for method in ["lookup", "async_service"] {
             let name = format!("Client.{method}");

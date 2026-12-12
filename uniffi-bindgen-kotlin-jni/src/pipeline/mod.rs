@@ -55,7 +55,7 @@ impl MapNode<initial::Root, ValidateLifecycle> for initial::Root {
         for namespace in self.namespaces.values() {
             if let Some(config) = &namespace.config_toml {
                 uniffi_bindgen::LifecycleConfig::from_root_toml(&toml::from_str(config)?)?
-                    .validate_initial(namespace)?;
+                    .validate_initial(&self, namespace)?;
             }
         }
         Ok(self)
