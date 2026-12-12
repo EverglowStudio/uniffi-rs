@@ -63,6 +63,13 @@ pub(crate) fn render(
     }
     source.push_str(&super::rust_trait_imports(package)?);
     write_temporal_helpers(&mut source);
+    if package.rust.engines[&EngineKind::WasmBindgen]
+        .operations
+        .iter()
+        .any(super::has_mutable_bytes)
+    {
+        write_mutable_byte_helpers(&mut source);
+    }
     source.push_str(&render_callback_helpers(package)?);
     source.push_str(&render_named_helpers(package)?);
     source.push_str(&render_stream_helpers(package)?);
@@ -125,6 +132,43 @@ use wasm_bindgen::JsCast;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
+"#,
+    );
+}
+
+fn write_mutable_byte_helpers(source: &mut String) {
+    source.push_str(
+        r#"
+// Resolve the built-ins on the prototype. A view may override length, buffer
+// or set; no user method should receive a temporary view of Wasm memory.
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = ArrayBuffer)]
+    type UniffiByteBuffer;
+    #[wasm_bindgen(method, getter = byteLength, final, catch, js_class = ArrayBuffer)]
+    fn byte_length(this: &UniffiByteBuffer) -> Result<f64, JsValue>;
+    #[wasm_bindgen(js_name = Uint8Array)]
+    type UniffiMutableView;
+    #[wasm_bindgen(method, getter, final, catch, js_class = Uint8Array)]
+    fn buffer(this: &UniffiMutableView) -> Result<UniffiByteBuffer, JsValue>;
+    #[wasm_bindgen(method, getter, final, catch, js_class = Uint8Array)]
+    fn length(this: &UniffiMutableView) -> Result<u32, JsValue>;
+    #[wasm_bindgen(method, final, catch, js_class = Uint8Array, js_name = set)]
+    fn write_back(this: &UniffiMutableView, bytes: &[u8]) -> Result<(), JsValue>;
+    #[wasm_bindgen(js_namespace = Uint8Array, js_name = "prototype.set.call", catch)]
+    fn __uniffi_copy_view(bytes: &mut [u8], view: &UniffiMutableView) -> Result<(), JsValue>;
+}
+
+fn __uniffi_lower_mutable_bytes(value: JsValue) -> Result<(UniffiMutableView, Vec<u8>), JsValue> {
+    let view = value.dyn_into::<UniffiMutableView>()
+        .map_err(|_| JsValue::from_str("expected Uint8Array"))?;
+    // An ArrayBuffer brand check also works for cross-realm buffers and
+    // rejects SharedArrayBuffer even when its prototype was changed.
+    view.buffer()?.byte_length()?;
+    let mut bytes = vec![0; view.length()? as usize];
+    __uniffi_copy_view(&mut bytes, &view)?;
+    Ok((view, bytes))
+}
 "#,
     );
 }
@@ -2905,11 +2949,12 @@ fn render_operations(package: &NormalizedPackage) -> Result<String> {
         let async_fn = matches!(operation.async_kind, uniffi_js_abi::AsyncKind::Async);
         let async_token = async_fn.then(|| quote!(async));
         let managed = super::async_calls::managed(operation);
-        let fallible = operation.throws.is_some() || managed;
+        let fallible = operation.throws.is_some() || managed || super::has_mutable_bytes(operation);
         let needs_host = operation.callback_use_sites(package).unwrap_or(false);
         let mut params = Vec::new();
         let mut call_arguments = Vec::new();
         let mut lowered_arguments = Vec::new();
+        let mut write_back = Vec::new();
         if needs_host {
             params.push(quote!(host: JsValue));
             if !managed {
@@ -2937,6 +2982,16 @@ fn render_operations(package: &NormalizedPackage) -> Result<String> {
                 conversion: argument.conversion.clone(),
             };
             let arg = rust_ident(&format!("arg{index}"));
+            let core_arg = rust_ident(&format!("__uniffi_arg_{index}"));
+            if argument.ownership == uniffi_js_abi::Ownership::BorrowedMut {
+                params.push(quote!(#arg: JsValue));
+                lowered_arguments.push(quote! {
+                    let (#arg, mut #core_arg) = __uniffi_lower_mutable_bytes(#arg)?;
+                });
+                call_arguments.push(rust_call_argument(quote!(#core_arg), argument.ownership));
+                write_back.push(quote!(#arg.write_back(&#core_arg)?;));
+                continue;
+            }
             let default = super::rust_default_argument(package, operation, index);
             let ty = if default {
                 quote!(JsValue)
@@ -2944,7 +2999,6 @@ fn render_operations(package: &NormalizedPackage) -> Result<String> {
                 wasm_param_type(&binding)
             };
             params.push(quote!(#arg: #ty));
-            let core_arg = rust_ident(&format!("__uniffi_arg_{index}"));
             let input_group = operation.stream_resources.iter().find(|group| {
                 group.direction == uniffi_js_engine_schema::StreamDirection::Input
                     && matches!(
@@ -3030,6 +3084,16 @@ fn render_operations(package: &NormalizedPackage) -> Result<String> {
             quote!((#call).map_err(__uniffi_local_error)?)
         } else {
             call
+        };
+        let call = if write_back.is_empty() {
+            call
+        } else {
+            // A business Err still commits every write, in argument order.
+            quote!({
+                let __uniffi_result = #call;
+                #(#write_back)*
+                __uniffi_result
+            })
         };
         let call = super::canonical_return(operation, call);
         let call = if operation.throws.is_some() {

@@ -224,6 +224,13 @@ pub(super) fn source_stream(
     }
 }
 
+fn has_mutable_bytes(operation: &RustOperationPlan) -> bool {
+    operation
+        .arguments
+        .iter()
+        .any(|argument| argument.ownership == Ownership::BorrowedMut)
+}
+
 fn output_pull(operation: &RustOperationPlan) -> bool {
     matches!(
         operation.call_target,
@@ -1266,6 +1273,7 @@ fn family_operations(
                 kind: family_kind(operation.kind),
                 async_kind: family_async(operation.async_kind),
                 fallible: operation.throws.is_some()
+                    || has_mutable_bytes(operation)
                     || async_calls::managed(operation)
                     || output_pull(operation),
                 argument_count: operation.arguments.len()
@@ -2163,15 +2171,22 @@ fn render_temporal_helpers(flavor: NativeFlavor) -> Result<String> {
                 env: #napi::sys::napi_env,
                 value: #napi::sys::napi_value,
             ) -> Result<Self> {
+                Self::read(Object::from_raw(env, value), false)
+            }
+        }
+
+        impl __UniffiNapiBytes {
+            fn read(view: Object<'_>, writable: bool) -> Result<Self> {
+                let raw = view.value();
                 let mut kind = 0;
                 let mut length = 0;
                 let mut buffer = ::std::ptr::null_mut();
                 // SAFETY: N-API invokes conversion on the value's JS thread
                 // with a live handle. Inspect metadata without borrowing data.
-                let status = #napi::sys::napi_get_typedarray_info(
-                    env, value, &mut kind, &mut length, ::std::ptr::null_mut(),
+                let status = unsafe { #napi::sys::napi_get_typedarray_info(
+                    raw.env, raw.value, &mut kind, &mut length, ::std::ptr::null_mut(),
                     &mut buffer, ::std::ptr::null_mut(),
-                );
+                ) };
                 if status != #napi::sys::Status::napi_ok {
                     return Err(Error::new(Status::from(status), "expected Uint8Array"));
                 }
@@ -2179,21 +2194,35 @@ fn render_temporal_helpers(flavor: NativeFlavor) -> Result<String> {
                     return Err(Error::new(Status::InvalidArg, "expected Uint8Array"));
                 }
                 let mut ordinary_buffer = false;
-                let status = #napi::sys::napi_is_arraybuffer(env, buffer, &mut ordinary_buffer);
+                // SAFETY: buffer was returned by the successful inspection above.
+                let status = unsafe { #napi::sys::napi_is_arraybuffer(raw.env, buffer, &mut ordinary_buffer) };
                 if status != #napi::sys::Status::napi_ok {
                     return Err(Error::new(Status::from(status), "failed to inspect byte buffer"));
                 }
+                if writable {
+                    if !ordinary_buffer {
+                        return Err(Error::new(Status::InvalidArg, "mutable bytes require ArrayBuffer"));
+                    }
+                    let mut detached = false;
+                    // SAFETY: This is the ordinary buffer of the live view.
+                    #napi::check_status!(unsafe {
+                        #napi::sys::napi_is_detached_arraybuffer(raw.env, buffer, &mut detached)
+                    })?;
+                    if detached {
+                        return Err(Error::new(Status::InvalidArg, "detached mutable byte buffer"));
+                    }
+                }
                 let bytes = if ordinary_buffer {
-                    // No JS re-entry occurs between borrowing and copying an
-                    // ordinary ArrayBuffer; no borrowed memory leaves this call.
-                    Uint8ArraySlice::from_napi_value(env, value)?.as_ref().to_vec()
+                    // SAFETY: The live ordinary Uint8Array has been checked.
+                    // No JS re-entry occurs between borrowing and copying the
+                    // exact view. No borrowed memory leaves this call.
+                    unsafe { Uint8ArraySlice::from_napi_value(raw.env, raw.value)? }.as_ref().to_vec()
                 } else {
                     // A SharedArrayBuffer may change on another JS worker.
                     // Let the VM read elements rather than forming a Rust slice.
                     let length = u32::try_from(length)
                         .map_err(|_| Error::new(Status::InvalidArg, "byte buffer is too large"))?;
-                    let object = Object::from_raw(env, value);
-                    (0..length).map(|index| object.get_element::<u8>(index))
+                    (0..length).map(|index| view.get_element::<u8>(index))
                         .collect::<Result<Vec<u8>>>()?
                 };
                 Ok(Self(bytes))
@@ -4079,6 +4108,36 @@ fn render_operation_helpers_for(
     let mut stream_closers = Vec::new();
     let error_descriptor = flavor.error_descriptor();
     let operations = &package.rust.engines[&engine].operations;
+    if operations.iter().any(has_mutable_bytes) {
+        // Never hold a reference into JS memory across another conversion or
+        // the component call. Each argument owns a separate snapshot, even
+        // when multiple JS views overlap. Only the VM writes to the view.
+        source.extend(quote! {
+            struct __UniffiMutableBytes<'env> {
+                view: Object<'env>,
+                bytes: Vec<u8>,
+            }
+
+            fn __uniffi_lower_mutable_bytes(view: Object<'_>)
+                -> ::std::result::Result<__UniffiMutableBytes<'_>, #error_descriptor>
+            {
+                let bytes = __UniffiNapiBytes::read(view, true)
+                    .map_err(|error| #error_descriptor::validation(error.to_string()))?;
+                Ok(__UniffiMutableBytes { view, bytes: bytes.0 })
+            }
+
+            impl __UniffiMutableBytes<'_> {
+                fn write_back(self) -> Result<()> {
+                    let env = Env::from(self.view.value().env);
+                    let constructor: Function<'_, (), ()> =
+                        env.get_global()?.get_named_property("Uint8Array")?;
+                    let prototype: Object = constructor.get_named_property("prototype")?;
+                    let set: Function<'_, __UniffiNapiBytes, ()> = prototype.get_named_property("set")?;
+                    set.apply(self.view, __UniffiNapiBytes(self.bytes))
+                }
+            }
+        });
+    }
     for operation in operations {
         if let Some(error_id) = operation.throws {
             let error_type = package
@@ -4165,6 +4224,9 @@ fn render_operation_helpers_for(
             }
         }
         for (index, binding) in operation.arguments.iter().enumerate() {
+            if binding.ownership == Ownership::BorrowedMut {
+                continue;
+            }
             if rust_default_argument(package, operation, index) {
                 let value_binding = RustValueBinding {
                     rust_type: binding.rust_type.clone(),
@@ -5112,6 +5174,7 @@ fn render_native_operation_wrappers(
         ));
         let mut parameters = Vec::new();
         let mut call_arguments = Vec::new();
+        let mut write_back = Vec::new();
         // Constructors may carry the object type in the normalized receiver
         // slot as their result carrier, but the Rust constructor itself has
         // no receiver argument.  Only method call targets lower an explicit
@@ -5133,13 +5196,21 @@ fn render_native_operation_wrappers(
             parameters.push(quote!(#name: #ty));
         }
         for argument in &operation.arguments {
+            let name = rust_ident(&argument.rust_name);
+            if argument.ownership == Ownership::BorrowedMut {
+                parameters.push(quote!(mut #name: __UniffiMutableBytes<'_>));
+                call_arguments.push(rust_call_argument(quote!(#name.bytes), argument.ownership));
+                write_back.push(quote! {
+                    #name.write_back().map_err(|error| #descriptor::validation(error.to_string()))?;
+                });
+                continue;
+            }
             let binding = RustValueBinding {
                 rust_type: argument.rust_type.clone(),
                 carrier: argument.carrier,
                 conversion: argument.conversion.clone(),
             };
             let ty = core_type_for_binding(package, &binding)?;
-            let name = rust_ident(&argument.rust_name);
             parameters.push(quote!(#name: #ty));
             call_arguments.push(if async_calls::local_method(operation) {
                 quote!(#name)
@@ -5236,6 +5307,25 @@ fn render_native_operation_wrappers(
                 call_expression,
             ),
         };
+        // Publish all writes before mapping a declared business failure.
+        // A detached view is a transport failure even on an infallible API.
+        if !write_back.is_empty() {
+            let result = if operation.throws.is_some() {
+                let map = path_for_helper(operation.operation_id.index(), "error", "error");
+                quote!(__uniffi_result.map_err(#map))
+            } else {
+                quote!(Ok(__uniffi_result))
+            };
+            source.extend(quote! {
+                #[doc(hidden)]
+                fn #wrapper(#(#parameters),*) -> ::std::result::Result<#return_type, #descriptor> {
+                    let __uniffi_result = #return_expression;
+                    #(#write_back)*
+                    #result
+                }
+            });
+            continue;
+        }
         let return_type = if let Some(throws) = operation.throws {
             let error_type = package
                 .rust
@@ -5298,6 +5388,15 @@ fn napi_argument(
         carrier: binding.carrier,
         conversion: binding.conversion.clone(),
     };
+    if binding.ownership == Ownership::BorrowedMut {
+        return Ok(napi_uniffi_engine::RustArgumentPlan {
+            name,
+            binding: napi_uniffi_engine::ArgumentBinding::LowerWith {
+                carrier_type: syn::parse_quote!(napi::bindgen_prelude::Object<'_>),
+                lower: syn::parse_quote!(crate::__uniffi_lower_mutable_bytes),
+            },
+        });
+    }
     // Resource receivers are unwrapped by the N-API session immediately
     // before invoking the raw native function.  Ordinary resource
     // arguments, in contrast, stay as the engine-private `{ handle }`
@@ -5625,7 +5724,10 @@ fn napi_operation(
             },
         }
     };
-    let error_binding = if async_calls::managed(operation) || output_pull(operation) {
+    let error_binding = if async_calls::managed(operation)
+        || output_pull(operation)
+        || has_mutable_bytes(operation)
+    {
         napi_uniffi_engine::ErrorBinding::Descriptor {
             map: syn::parse_quote!(crate::__uniffi_call_error),
         }
@@ -7220,7 +7322,10 @@ fn wasm_operation_plan(
         .collect::<Result<Vec<_>>>()?;
 
     for (index, argument) in arguments.iter_mut().enumerate() {
-        if rust_default_argument(package, operation, index) {
+        if rust_default_argument(package, operation, index)
+            || operation.arguments[index].ownership == Ownership::BorrowedMut
+        {
+            // A Vec<u8> wasm-bindgen parameter has already lost the source view.
             argument.abi_carrier = wasm_bindgen_uniffi_engine::WasmCarrier::JsValue;
         }
     }
@@ -7321,7 +7426,10 @@ fn wasm_operation_plan(
         // private framework error identity keeps transport cancellation separate
         // from the component's declared business error type table.
         throws: operation.throws.map(TypeId::index).or_else(|| {
-            (async_calls::managed(operation) || output_pull(operation)).then_some(u32::MAX)
+            (async_calls::managed(operation)
+                || output_pull(operation)
+                || has_mutable_bytes(operation))
+            .then_some(u32::MAX)
         }),
         callback_use_sites,
         resource_use_sites: wasm_resource_use_sites(package, operation),

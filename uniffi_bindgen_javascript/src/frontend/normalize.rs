@@ -4322,6 +4322,41 @@ mod tests {
     }
 
     #[test]
+    fn mutable_byte_borrows_cannot_cross_an_async_boundary() {
+        for (is_async, rust_async) in [(true, false), (false, true), (true, true)] {
+            let mut group = uniffi_meta::MetadataGroup {
+                namespace: uniffi_meta::NamespaceMetadata {
+                    crate_name: "async_bytes".into(),
+                    name: "async_bytes".into(),
+                },
+                namespace_docstring: None,
+                items: Default::default(),
+            };
+            let mut view = uniffi_meta::FnParamMetadata::simple("view", Type::Bytes);
+            view.pass_by = uniffi_meta::PassBy::MutRef;
+            group.add_item(
+                uniffi_meta::FnMetadata {
+                    module_path: "async_bytes".into(),
+                    name: "fill".into(),
+                    orig_name: None,
+                    is_async,
+                    rust_async,
+                    rust_return_is_result: false,
+                    rust_stream_item_is_result: false,
+                    inputs: vec![view],
+                    return_type: None,
+                    throws: None,
+                    checksum: None,
+                    docstring: None,
+                }
+                .into(),
+            );
+            let error = normalize(BindingInput::new(&[metadata_component(group)])).unwrap_err();
+            assert!(error.to_string().contains("[ByMutRef]"), "{error}");
+        }
+    }
+
+    #[test]
     fn operation_defaults_and_arc_receiver_ownership_are_preserved() {
         let component = component_idl(
             "defaults_receiver_crate",
