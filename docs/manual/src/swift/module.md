@@ -27,3 +27,30 @@ other Swift code or used from the Swift command-line REPL.
 If you are creating an XCFramework with this code, make sure to rename the modulemap file
 to `module.modulemap`, the default value expected by Clang and XCFrameworks for exposing
 the C FFI library to Swift.
+
+## Native macOS static library
+
+With the `cli-javascript` feature enabled, the `artifacts` command can stage
+a native macOS archive and its Swift bindings together. Declare
+`staticlib` in the Rust library's `crate-type`. Run from the Cargo workspace.
+
+```sh
+uniffi-bindgen artifacts build --target apple --apple-staticlib \
+  --manifest-path crates/example/Cargo.toml --managed-layout \
+  --package-dir target/bindings/mac --crate example \
+  --config bindings.toml --no-format
+```
+
+The optional global config can set the Swift module name explicitly.
+
+```toml
+[crates.example.bindings.swift]
+module_name = "Example"
+```
+
+The CLI takes the archive from this Cargo invocation and reads its metadata
+to generate `Example.swift`, `ExampleFFI.h` and `ExampleFFI.modulemap`.
+The files sit beside `libexample.a` in `target/bindings/mac/artifacts/apple/`.
+Use a dedicated, empty or already managed package directory. A successful build
+replaces the entire directory. The host macOS triple is the only supported
+`--apple-target` in this mode. App packaging and signing stay with the caller.

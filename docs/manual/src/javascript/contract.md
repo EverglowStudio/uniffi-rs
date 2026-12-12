@@ -449,10 +449,59 @@ process, path, or content information.
 
 An empty directory can be claimed. A non-empty directory must already contain
 the exact marker; otherwise generation refuses to overwrite it. A failed
-staging build leaves the published generation untouched. Concurrent writers,
-crash recovery, version selection, lockfiles, package checksums, and cache
-policy are intentionally outside this generator and belong to the future
-dependency CLI.
+staging build leaves the published generation untouched. The caller owns
+concurrent writer exclusion, crash recovery and receipt policy.
+
+### Managed Wasm plans
+
+Inspect the host for an existing native library with the same manifest, features,
+configuration and output layout that the build will use.
+
+```sh
+uniffi-bindgen artifacts plan --json --target wasm --managed-layout \
+  --manifest-path crates/example/Cargo.toml --package-dir target/bindings/web \
+  --library-path target/debug/libexample.dylib --cargo-feature web \
+  --config bindings.toml
+```
+
+Preview requires a compiled library. It runs the usual generator in a private
+sibling directory and resolves the host with Cargo metadata for
+`wasm32-unknown-unknown`. It never compiles the core or host and discards the
+stage on exit. Cargo can fetch dependencies. An explicit library must already
+match the requested crate and feature set.
+
+For a build receipt, use **one** `artifacts build --plan-json` process with the
+same arguments. Omit `--library-path` to build the native library once and
+read Cargo's output for that invocation. The CLI writes one JSON line to
+stdout and waits for the caller to finish checking the inputs. For example,
+a Python caller can use the following sequence.
+
+```python
+with subprocess.Popen([bindgen, "artifacts", "build", "--plan-json", *args],
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+    plan = json.loads(process.stdout.readline())
+    before = fingerprint(plan["host_metadata"])
+    process.stdin.write("build\n")
+    process.stdin.close()
+    if process.wait() != 0:
+        raise RuntimeError("Wasm build failed")
+```
+
+Closing stdin without the exact `build` line cancels publication. The process
+reuses its prepared package and builds the host with `--locked`. JSON describes
+that invocation only. There is no on-disk plan cache or replay of generated code.
+
+Schema 1 includes `host_manifest`, `host_lock`, package-relative
+`host_manifest_path` and `artifact`, the effective `host_feature_args`, and
+`host_metadata`. The latter contains Cargo format-1 resolve nodes and package
+identity fields. Only the temporary host root uses the stable ID
+`<generated-host>` and a relative manifest path. Real dependency paths, sources,
+aliases, features and target predicates remain visible. Recheck the published
+manifest with `cargo metadata --locked --format-version 1 --filter-platform
+wasm32-unknown-unknown` and the reported `host_feature_args`. Identical plans
+can describe different source contents. For a build receipt, also compare
+fingerprints of the sources, configs, support files, explicit library, tools
+and build environment before and after the build.
 
 ## Internal boundary
 

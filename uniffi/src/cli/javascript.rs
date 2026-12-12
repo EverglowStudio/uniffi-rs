@@ -4,9 +4,9 @@
 
 use anyhow::{bail, Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
-use cargo_metadata::MetadataCommand;
+use cargo_metadata::{CargoOpt, MetadataCommand};
 #[cfg(feature = "cli-ohos")]
-use cargo_metadata::{CargoOpt, DependencyKind, Package};
+use cargo_metadata::{DependencyKind, Package};
 use clap::{Args, Subcommand, ValueEnum};
 use std::process::Command;
 #[cfg(feature = "cli-javascript")]
@@ -196,8 +196,7 @@ pub(crate) struct BuildWasmArgs {
     pub(crate) library_path: Option<Utf8PathBuf>,
 
     /// Optional UDL or source input passed directly to the JS generator.
-    /// When set, this overrides the built-library path for generation, but
-    /// the root package is still built as part of the orchestration.
+    /// When set, this skips native compilation and overrides --library-path.
     #[clap(long)]
     pub(crate) source: Option<Utf8PathBuf>,
 
@@ -578,6 +577,7 @@ pub(crate) fn run(args: JavascriptArgs) -> Result<()> {
 
 pub(crate) fn generate_js(
     manifest_path: &Utf8Path,
+    cargo_features: &[String],
     source: Utf8PathBuf,
     out_dir: Utf8PathBuf,
     package_root: Utf8PathBuf,
@@ -601,6 +601,9 @@ pub(crate) fn generate_js(
     };
     let mut cargo_metadata = MetadataCommand::new();
     cargo_metadata.manifest_path(manifest_path.as_std_path());
+    if !cargo_features.is_empty() {
+        cargo_metadata.features(CargoOpt::SomeFeatures(cargo_features.to_vec()));
+    }
     if metadata_no_deps {
         cargo_metadata.no_deps();
     }
@@ -611,6 +614,7 @@ pub(crate) fn generate_js(
         metadata,
         CargoMetadataOptions {
             no_deps: metadata_no_deps,
+            features: cargo_features.to_vec(),
             ..CargoMetadataOptions::default()
         },
     ));
@@ -681,6 +685,7 @@ fn build(args: BuildArgs) -> Result<()> {
     }
     let package = generate_js(
         &manifest_path,
+        &args.cargo_features,
         generation_source,
         args.out_dir.clone(),
         args.out_dir.clone(),
@@ -696,7 +701,7 @@ fn build(args: BuildArgs) -> Result<()> {
         flavors,
         args.artifact_dir.clone(),
     )?;
-    build_wasm_with_generation(args.wasm_args(), false, Some(&package))
+    build_wasm_with_generation(args.wasm_args(), Some(&package), false)
         .context("building JavaScript wasm target")?;
     build_napi_with_generation(args.napi_args(), false, Some(&package))
         .context("building JavaScript N-API target")?;
@@ -704,7 +709,7 @@ fn build(args: BuildArgs) -> Result<()> {
 }
 
 pub(crate) fn build_wasm(args: BuildWasmArgs) -> Result<()> {
-    build_wasm_with_generation(args, true, None)
+    build_wasm_with_generation(args, None, false)
 }
 
 /// Build a wasm host whose package sources have already been prepared by the
@@ -713,14 +718,15 @@ pub(crate) fn build_wasm(args: BuildWasmArgs) -> Result<()> {
 pub(crate) fn build_wasm_prepared(
     args: BuildWasmArgs,
     package: &uniffi_bindgen_javascript::package::GeneratedPackage,
+    locked: bool,
 ) -> Result<()> {
-    build_wasm_with_generation(args, false, Some(package))
+    build_wasm_with_generation(args, Some(package), locked)
 }
 
 fn build_wasm_with_generation(
     mut args: BuildWasmArgs,
-    prepare_generation: bool,
     prepared_package: Option<&uniffi_bindgen_javascript::package::GeneratedPackage>,
+    locked: bool,
 ) -> Result<()> {
     normalize_default_package_root(&mut args.package_root, &args.out_dir);
     normalize_default_host_crates_dir(&mut args.host_crates_dir, &args.package_root);
@@ -757,7 +763,7 @@ fn build_wasm_with_generation(
         );
     }
     preflight_wasm_build_paths(&args)?;
-    let result = build_wasm_inner(args, prepare_generation, prepared_package);
+    let result = build_wasm_inner(args, prepared_package, locked);
     drop(workspace);
     result
 }
@@ -844,7 +850,7 @@ fn windows_wasm_semantic_path_key(path: &Utf8Path) -> Result<String> {
     Ok(key)
 }
 
-fn wasm_preflight_nofollow(path: &Utf8Path) -> Result<Utf8PathBuf> {
+pub(super) fn wasm_preflight_nofollow(path: &Utf8Path) -> Result<Utf8PathBuf> {
     let path = wasm_absolute_lexical_path(path)?;
     let mut current = path.as_path();
     let mut missing = Vec::new();
@@ -1018,12 +1024,10 @@ fn preflight_wasm_build_paths(args: &BuildWasmArgs) -> Result<()> {
 
 fn build_wasm_inner(
     args: BuildWasmArgs,
-    prepare_generation: bool,
     prepared_package: Option<&uniffi_bindgen_javascript::package::GeneratedPackage>,
+    locked: bool,
 ) -> Result<()> {
     let manifest_path = canonicalize_or_keep(&args.manifest_path);
-    let core_meta = cargo_package_metadata(&manifest_path)?;
-
     let core_target_dir = args
         .core_target_dir
         .as_ref()
@@ -1056,48 +1060,24 @@ fn build_wasm_inner(
         }
     }
 
-    let mut build_core =
-        cargo_build_command(&args.cargo_bin, &manifest_path, &[], args.release, None);
-    add_cargo_feature_args(&mut build_core, &args.cargo_features);
-    if let Some(target_dir) = &core_target_dir {
-        build_core
-            .env("CARGO_TARGET_DIR", target_dir.as_str())
-            .env("CARGO_INCREMENTAL", "0");
-    }
-    run_command(
-        &args.cargo_bin,
-        &mut build_core,
-        "cargo",
-        "install Rust's cargo toolchain or pass --cargo-bin <path>",
-    )?;
-    let generation_source = if let Some(source) = &args.source {
-        canonicalize_or_keep(source)
-    } else {
-        let library_path = args
-            .library_path
-            .clone()
-            .map(|p| canonicalize_or_keep(&p))
-            .unwrap_or_else(|| {
-                core_target_dir
-                    .as_deref()
-                    .map(|target| core_meta.host_cdylib_path_in(target, args.release))
-                    .unwrap_or_else(|| core_meta.host_cdylib_path(args.release))
-            });
-        if !library_path.exists() {
-            bail!(
-                "built library not found at {}. Ensure the downstream crate declares a cdylib target, pass --library-path <path>, or pass --source <udl-or-library>",
-                library_path
-            );
-        }
-        library_path
-    };
-
-    // A standalone invocation creates its package plan here.  The managed
-    // coordinator passes the exact plan it already prepared, so no second
-    // generation pass (and no rediscovery from generated files) is possible.
-    let owned_package = if prepared_package.is_none() && prepare_generation {
+    // A prepared package owns both its metadata and the exact generated host
+    // sources. Only standalone commands need to build a native metadata source.
+    let owned_package = if prepared_package.is_none() {
+        let generation_source =
+            if let Some(source) = args.source.as_ref().or(args.library_path.as_ref()) {
+                canonicalize_or_keep(source)
+            } else {
+                build_core_library(
+                    &manifest_path,
+                    &args.cargo_bin,
+                    &args.cargo_features,
+                    args.release,
+                    core_target_dir.as_ref(),
+                )?
+            };
         Some(generate_js(
             &manifest_path,
+            &args.cargo_features,
             generation_source,
             args.out_dir.clone(),
             args.package_root.clone(),
@@ -1145,32 +1125,18 @@ fn build_wasm_inner(
         args.release,
         None,
     );
-    build_wasm_host
-        .arg("--target")
-        .arg("wasm32-unknown-unknown");
+    build_wasm_host.arg("--target").arg(WASM_TARGET);
+    if locked {
+        build_wasm_host.arg("--locked");
+    }
     if let Some(target_dir) = &target_dir {
         build_wasm_host
-            .env("CARGO_TARGET_DIR", target_dir.as_str())
+            .env("CARGO_TARGET_DIR", target_dir)
+            .env("CARGO_BUILD_BUILD_DIR", target_dir)
             .env("CARGO_INCREMENTAL", "0");
     }
-    run_command(
-        &args.cargo_bin,
-        &mut build_wasm_host,
-        "cargo",
-        "install Rust's wasm32-unknown-unknown target with `rustup target add wasm32-unknown-unknown`",
-    )?;
-    let wasm_artifact = wasm_artifact_path_from_spec(
-        &args.package_root,
-        wasm_spec,
-        target_dir.as_deref(),
-        args.release,
-    );
-    if !wasm_artifact.exists() {
-        bail!(
-            "built wasm artifact not found at {} after cargo build",
-            wasm_artifact
-        );
-    }
+    let wasm_artifact = build_library(&mut build_wasm_host, &wasm_manifest, "wasm")
+        .context("building generated host for wasm32-unknown-unknown")?;
 
     let wasm_bindgen_out_dir = args
         .wasm_bindgen_out_dir
@@ -1274,6 +1240,7 @@ fn build_napi_with_generation(
     let owned_package = if prepared_package.is_none() && prepare_generation {
         Some(generate_js(
             &manifest_path,
+            &args.cargo_features,
             generation_source,
             args.out_dir.clone(),
             args.package_root.clone(),
@@ -1844,6 +1811,7 @@ fn build_ohos_internal_with_generation(
     let owned_package = if prepared_package.is_none() && prepare_generation {
         Some(generate_js(
             &manifest_path,
+            &args.cargo_features,
             generation_source,
             args.out_dir.clone(),
             args.package_root.clone(),
@@ -2524,6 +2492,71 @@ edition = "2021"
     }
 }
 
+pub(super) const WASM_TARGET: &str = "wasm32-unknown-unknown";
+
+pub(super) fn build_core_library(
+    manifest: &Utf8Path,
+    cargo: &str,
+    features: &[String],
+    release: bool,
+    target_dir: Option<&Utf8PathBuf>,
+) -> Result<Utf8PathBuf> {
+    let mut command = cargo_build_command(cargo, manifest, &[], release, None);
+    add_cargo_feature_args(&mut command, features);
+    if let Some(target_dir) = target_dir {
+        let root = resolve_cwd_path(target_dir)?;
+        command
+            .env("CARGO_TARGET_DIR", &root)
+            .env("CARGO_BUILD_BUILD_DIR", &root)
+            .env("CARGO_INCREMENTAL", "0");
+    }
+    build_library(&mut command, manifest, std::env::consts::DLL_EXTENSION)
+}
+
+/// Use Cargo's output for this manifest and invocation, including fresh hits.
+/// Searching a shared target directory by name can pick up an unrelated build.
+pub(super) fn build_library(
+    command: &mut Command,
+    manifest: &Utf8Path,
+    extension: &str,
+) -> Result<Utf8PathBuf> {
+    let manifest = manifest.canonicalize_utf8()?;
+    let output = command
+        .args(["--lib", "--message-format=json-render-diagnostics"])
+        .output()
+        .with_context(|| format!("running Cargo build for {manifest}"))?;
+    if !output.status.success() {
+        bail!(
+            "Cargo build failed for {manifest}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let mut files = Vec::new();
+    let crate_type = if extension == "a" {
+        cargo_metadata::CrateType::StaticLib
+    } else {
+        cargo_metadata::CrateType::CDyLib
+    };
+    for message in cargo_metadata::Message::parse_stream(output.stdout.as_slice()) {
+        if let cargo_metadata::Message::CompilerArtifact(artifact) = message? {
+            if artifact.target.crate_types.contains(&crate_type)
+                && artifact.manifest_path == manifest
+            {
+                files.extend(
+                    artifact
+                        .filenames
+                        .into_iter()
+                        .filter(|path| path.extension() == Some(extension)),
+                );
+            }
+        }
+    }
+    match files.as_slice() {
+        [path] if path.is_file() => Ok(path.clone()),
+        _ => bail!("Cargo did not emit one .{extension} library for {manifest}"),
+    }
+}
+
 pub(crate) fn cargo_build_command<'a>(
     cargo_bin: &str,
     manifest_path: &'a Utf8Path,
@@ -2592,7 +2625,7 @@ fn host_manifest_path(
     Ok(package_path(package_root, &spec.crate_root)?.join("Cargo.toml"))
 }
 
-fn host_feature_args(
+pub(super) fn host_feature_args(
     spec: &uniffi_bindgen_javascript::package::HostBuildSpec,
     features: &[String],
 ) -> Vec<String> {
@@ -2620,20 +2653,6 @@ fn host_cdylib_path_from_spec(
         .unwrap_or_else(|| package_root.join(&spec.crate_root).join("target"));
     root.join(if release { "release" } else { "debug" })
         .join(host_cdylib_filename(&spec.lib_target))
-}
-
-fn wasm_artifact_path_from_spec(
-    package_root: &Utf8Path,
-    spec: &uniffi_bindgen_javascript::package::HostBuildSpec,
-    target_dir: Option<&Utf8Path>,
-    release: bool,
-) -> Utf8PathBuf {
-    let root = target_dir
-        .map(Utf8Path::to_path_buf)
-        .unwrap_or_else(|| package_root.join(&spec.crate_root).join("target"));
-    root.join("wasm32-unknown-unknown")
-        .join(if release { "release" } else { "debug" })
-        .join(format!("{}.wasm", spec.lib_target))
 }
 
 fn normalize_default_host_crates_dir(host_crates_dir: &mut Utf8PathBuf, package_root: &Utf8Path) {

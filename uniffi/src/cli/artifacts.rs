@@ -3,8 +3,8 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 use super::javascript::{
-    build_napi_prepared, build_wasm_prepared, cargo_build_command, emit_mini_program_wasm_runtime,
-    generate_js, run_command as javascript_run_command, BuildNapiArgs, BuildWasmArgs,
+    build_core_library, build_library, build_napi_prepared, build_wasm_prepared,
+    cargo_build_command, emit_mini_program_wasm_runtime, generate_js, BuildNapiArgs, BuildWasmArgs,
     NapiBuildFlavorArg, WasmBindgenTargetArg,
 };
 #[cfg(feature = "cli-ohos")]
@@ -22,6 +22,8 @@ use uniffi_bindgen_javascript::{package::GeneratedPackage, FlavorTarget, HostCra
 
 use super::artifact_staging::*;
 
+mod wasm_plan;
+
 #[derive(Args)]
 pub(crate) struct ArtifactsArgs {
     #[clap(subcommand)]
@@ -30,8 +32,25 @@ pub(crate) struct ArtifactsArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum ArtifactsCommands {
+    /// Inspect a managed Wasm host without compiling or publishing it.
+    ///
+    /// Requires --target wasm --managed-layout --library-path <compiled-library>.
+    /// Use artifacts build --plan-json to inspect and build in the same process.
+    Plan {
+        /// Write one JSON object to stdout.
+        #[clap(long, required = true)]
+        json: bool,
+        #[clap(flatten)]
+        args: BuildArgs,
+    },
     /// Build final UniFFI consumer artifacts.
-    Build(BuildArgs),
+    Build {
+        /// Print the managed Wasm plan and wait for a "build" line on stdin before compiling the host.
+        #[clap(long)]
+        plan_json: bool,
+        #[clap(flatten)]
+        args: BuildArgs,
+    },
 }
 
 #[derive(Clone, Args)]
@@ -48,8 +67,8 @@ pub(crate) struct BuildArgs {
     #[clap(long = "target", value_enum)]
     target: Vec<ArtifactTargetArg>,
 
-    /// Optional override for the library/cdylib path used for generation.
-    #[clap(long = "library-path")]
+    /// Read metadata from a compiled library. Skips native compilation for a Wasm-only build.
+    #[clap(long = "library-path", conflicts_with = "source")]
     library_path: Option<Utf8PathBuf>,
 
     /// Optional UDL or source input passed directly to the generator.
@@ -88,7 +107,7 @@ pub(crate) struct BuildArgs {
     #[clap(long)]
     release: bool,
 
-    /// Cargo features enabled on the root package for native artifacts.
+    /// Cargo features enabled on the root package and its generated hosts.
     /// May be repeated or comma-separated.
     #[clap(long = "cargo-feature", value_delimiter = ',')]
     cargo_features: Vec<String>,
@@ -101,7 +120,7 @@ pub(crate) struct BuildArgs {
     #[clap(long, short)]
     no_format: bool,
 
-    /// Path to optional uniffi config file.
+    /// Global UniFFI config file with [defaults], [crates.<name>] or [crate-roots].
     #[clap(long, short)]
     config: Option<Utf8PathBuf>,
 
@@ -308,9 +327,15 @@ pub(crate) struct BuildArgs {
     #[clap(last = true)]
     ohos_cargo_args: Vec<String>,
 
-    /// Apple Rust target triple. Defaults to iOS device and Apple Silicon simulator.
+    /// Apple Rust target triple. Defaults to iOS device and Apple Silicon simulator
+    /// for XCFrameworks or the native macOS target for --apple-staticlib.
     #[clap(long = "apple-target")]
     apple_target: Vec<String>,
+
+    /// Publish a native macOS static library, Swift sources, headers and module maps
+    /// together under artifacts/apple in a managed Apple package.
+    #[clap(long, requires = "managed_layout", conflicts_with_all = ["apple_xcframework_out", "apple_framework_name", "apple_swift_out", "source", "library_path"])]
+    apple_staticlib: bool,
 
     /// Output `.xcframework` path for `--target apple`.
     #[clap(long = "apple-xcframework-out")]
@@ -433,6 +458,17 @@ fn normalize_managed_public_output(
 
 impl ManagedLayout {
     fn apply(args: &mut BuildArgs, targets: &ExpandedTargets) -> Result<Option<Self>> {
+        if args.apple_staticlib {
+            if !args.managed_layout || args.target != [ArtifactTargetArg::Apple] {
+                bail!("--apple-staticlib requires --managed-layout with only --target apple");
+            }
+            let host = format!("{}-apple-darwin", std::env::consts::ARCH);
+            if !cfg!(target_os = "macos")
+                || (!args.apple_target.is_empty() && args.apple_target != [host])
+            {
+                bail!("--apple-staticlib supports only the native macOS target");
+            }
+        }
         if !args.managed_layout {
             if args.package_dir.is_some() {
                 bail!("--package-dir requires --managed-layout");
@@ -541,7 +577,7 @@ impl ManagedLayout {
                 }
             }
         }
-        if targets.apple {
+        if targets.apple && !args.apple_staticlib {
             args.apple_xcframework_out = Some(
                 artifact_root
                     .join("apple")
@@ -593,7 +629,7 @@ impl ManagedLayout {
         if targets.electron {
             self.emit_electron_entrypoint()?;
         }
-        if targets.apple {
+        if targets.apple && !args.apple_staticlib {
             self.emit_apple_package(meta, args)?;
         }
         self.emit_gitignore()?;
@@ -792,8 +828,14 @@ fn managed_private_args(
                 &layout.package_dir,
                 "Wasm",
             )?;
-            private.wasm_core_target_dir = Some(cache_root.join("core"));
-            private.wasm_target_dir = Some(cache_root.join("host"));
+            // Check both cache children before the initial native build can
+            // write through an alias into the previously published package.
+            private.wasm_core_target_dir = Some(super::javascript::wasm_preflight_nofollow(
+                &cache_root.join("core"),
+            )?);
+            private.wasm_target_dir = Some(super::javascript::wasm_preflight_nofollow(
+                &cache_root.join("host"),
+            )?);
         } else {
             private.wasm_core_target_dir = Some(build_root.join("wasm/core"));
             private.wasm_target_dir = Some(build_root.join("wasm/host"));
@@ -900,7 +942,15 @@ pub(in crate::cli) fn harmony_archive_stem(package_name: &str) -> Result<String>
 
 pub(crate) fn run(args: ArtifactsArgs) -> Result<()> {
     match args.command {
-        ArtifactsCommands::Build(args) => build(args),
+        ArtifactsCommands::Plan { args, .. } => wasm_plan::run(args, wasm_plan::Action::Preview),
+        ArtifactsCommands::Build {
+            args,
+            plan_json: true,
+        } => wasm_plan::run(args, wasm_plan::Action::Build),
+        ArtifactsCommands::Build {
+            args,
+            plan_json: false,
+        } => build(args),
     }
 }
 
@@ -1295,7 +1345,7 @@ fn build_multi_target_hsp(mut public_args: BuildArgs, targets: ExpandedTargets) 
             build_android(&private_args).context("building private Android artifact target")?;
         }
         if targets.wasm || targets.mini_program {
-            build_wasm_prepared(private_args.to_wasm_args()?, &package)
+            build_wasm_prepared(private_args.to_wasm_args()?, &package, false)
                 .context("building private wasm artifact target")?;
         }
         if targets.mini_program {
@@ -1368,50 +1418,22 @@ fn prepare_javascript_package(
     }
 
     let manifest_path = args.manifest_path.clone();
-    let metadata = cargo_package_metadata(&manifest_path)?;
-    let core_target_dir = if targets.wasm || targets.mini_program {
-        args.wasm_core_target_dir
-            .as_deref()
-            .map(resolve_cwd_path)
-            .transpose()?
-    } else {
-        None
-    };
-    let mut build_core =
-        cargo_build_command(&args.cargo_bin, &manifest_path, &[], args.release, None);
-    add_cargo_feature_args(&mut build_core, args);
-    if let Some(target_dir) = &core_target_dir {
-        build_core
-            .env("CARGO_TARGET_DIR", target_dir.as_str())
-            .env("CARGO_INCREMENTAL", "0");
-    }
-    javascript_run_command(
-        &args.cargo_bin,
-        &mut build_core,
-        "cargo",
-        "install Rust's cargo toolchain or pass --cargo-bin <path>",
-    )?;
-
-    let generation_source = if let Some(source) = &args.source {
-        source.clone()
-    } else {
-        let library_path = args.library_path.clone().unwrap_or_else(|| {
-            core_target_dir
-                .as_deref()
-                .map(|target| host_cdylib_path_in(&metadata, target, args.release))
-                .unwrap_or_else(|| host_cdylib_path(&metadata, args.release))
-        });
-        if !library_path.exists() {
-            bail!(
-                "built library not found at {}. Ensure the downstream crate declares a cdylib target, pass --library-path <path>, or pass --source <udl-or-library>",
-                library_path
-            );
-        }
-        library_path
-    };
+    let generation_source =
+        if let Some(source) = args.source.as_ref().or(args.library_path.as_ref()) {
+            source.clone()
+        } else {
+            build_core_library(
+                &manifest_path,
+                &args.cargo_bin,
+                &args.cargo_features,
+                args.release,
+                args.wasm_core_target_dir.as_ref(),
+            )?
+        };
 
     let package = generate_js(
         &manifest_path,
+        &args.cargo_features,
         generation_source,
         args.out_dir()?,
         args.package_root(),
@@ -1431,7 +1453,7 @@ fn prepare_javascript_package(
     Ok(package)
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct SupportSourceEntry {
     relative: Utf8PathBuf,
     bytes: Option<Vec<u8>>,
@@ -1554,6 +1576,7 @@ fn build_private_target_set(
     args: &BuildArgs,
     targets: &ExpandedTargets,
     package: Option<&GeneratedPackage>,
+    wasm_locked: bool,
 ) -> Result<()> {
     #[cfg(feature = "cli-ohos")]
     let hsp_first = targets.harmony && args.ohos_package_kind == super::ohos::PackageKind::Hsp;
@@ -1575,7 +1598,7 @@ fn build_private_target_set(
     if targets.wasm || targets.mini_program {
         let package =
             package.context("wasm artifact invocation has no prepared JavaScript package")?;
-        build_wasm_prepared(args.to_wasm_args()?, package)
+        build_wasm_prepared(args.to_wasm_args()?, package, wasm_locked)
             .context("building private managed wasm target")?;
     }
     if targets.mini_program {
@@ -1616,39 +1639,54 @@ fn build_managed_package(
     public_args: BuildArgs,
     targets: ExpandedTargets,
     layout: ManagedLayout,
+    plan_action: Option<wasm_plan::Action>,
 ) -> Result<()> {
     let stage = ManagedPackageStage::begin(&layout.package_dir)?;
     let private_layout = layout.rebased(stage.root())?;
-    (|| -> Result<()> {
-        let private_args = managed_private_args(&stage, &layout, &public_args, &targets)?;
-        let package = if targets.requires_javascript_package() {
-            Some(
-                prepare_javascript_package(&private_args, &targets)
-                    .context("preparing one managed JavaScript package")?,
-            )
-        } else {
-            None
-        };
-        build_private_target_set(&private_args, &targets, package.as_ref())?;
-        let meta = cargo_package_metadata(&public_args.manifest_path)?;
-        private_layout
-            .emit_supporting_files(&targets, &meta, &private_args)
-            .context("emitting managed package entrypoints and support files")?;
-        let build_root = stage.root().join("target");
-        match std::fs::symlink_metadata(&build_root) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-                bail!("managed build scratch must be a real directory: {build_root}")
-            }
-            Ok(_) => std::fs::remove_dir_all(&build_root)
-                .with_context(|| format!("cleaning managed build scratch {build_root}"))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("reading managed build scratch {build_root}"))
-            }
+    let private_args = managed_private_args(&stage, &layout, &public_args, &targets)?;
+    let package = if targets.requires_javascript_package() {
+        Some(
+            prepare_javascript_package(&private_args, &targets)
+                .context("preparing one managed JavaScript package")?,
+        )
+    } else {
+        None
+    };
+    let plan = if let Some(action) = plan_action {
+        let package = package
+            .as_ref()
+            .context("Wasm planning requires a generated package")?;
+        let plan = wasm_plan::Plan::prepare(&private_args, &layout, package, action)?;
+        plan.emit()?;
+        if action == wasm_plan::Action::Preview {
+            return Ok(());
         }
-        Ok(())
-    })()?;
+        plan.await_build(&private_args, package)?;
+        Some((plan, package))
+    } else {
+        None
+    };
+    build_private_target_set(&private_args, &targets, package.as_ref(), plan.is_some())?;
+    if let Some((plan, package)) = plan {
+        plan.verify(&private_args, package)?;
+    }
+    let meta = cargo_package_metadata(&public_args.manifest_path)?;
+    private_layout
+        .emit_supporting_files(&targets, &meta, &private_args)
+        .context("emitting managed package entrypoints and support files")?;
+    let build_root = stage.root().join("target");
+    match std::fs::symlink_metadata(&build_root) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            bail!("managed build scratch must be a real directory: {build_root}")
+        }
+        Ok(_) => std::fs::remove_dir_all(&build_root)
+            .with_context(|| format!("cleaning managed build scratch {build_root}"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("reading managed build scratch {build_root}"))
+        }
+    }
     stage.publish()
 }
 
@@ -1690,7 +1728,7 @@ fn build(mut args: BuildArgs) -> Result<()> {
         .context("preflighting Harmony HSP before target generation")?;
     }
     if let Some(layout) = managed_layout {
-        return build_managed_package(args, targets, layout);
+        return build_managed_package(args, targets, layout, None);
     }
     #[cfg(feature = "cli-ohos")]
     if targets.harmony && args.ohos_package_kind == super::ohos::PackageKind::Hsp {
@@ -1717,6 +1755,7 @@ fn build(mut args: BuildArgs) -> Result<()> {
                 javascript_package
                     .as_ref()
                     .context("wasm artifact invocation has no prepared JavaScript package")?,
+                false,
             )
             .context("building wasm artifact target")?;
         }
@@ -1926,7 +1965,52 @@ fn preflight_android_toolchain(args: &BuildArgs) -> Result<()> {
     Ok(())
 }
 
+fn generate_apple_bindings(
+    args: &BuildArgs,
+    source: Utf8PathBuf,
+    out_dir: Utf8PathBuf,
+) -> Result<()> {
+    generate(GenerateOptions {
+        languages: vec![TargetLanguage::Swift],
+        out_dir,
+        source,
+        config_override: args.config.clone(),
+        crate_filter: args.crate_name.clone(),
+        metadata_no_deps: args.metadata_no_deps,
+        format: !args.no_format,
+        features: args.cargo_features.clone(),
+        all_features: false,
+        no_default_features: false,
+        target: None,
+    })
+}
+
 fn build_apple(args: &BuildArgs) -> Result<()> {
+    if args.apple_staticlib {
+        let mut cargo = cargo_build_command(
+            &args.cargo_bin,
+            &args.manifest_path,
+            &[],
+            args.release,
+            None,
+        );
+        cargo
+            .arg("--target")
+            .arg(format!("{}-apple-darwin", std::env::consts::ARCH));
+        add_cargo_feature_args(&mut cargo, args);
+        let archive = build_library(&mut cargo, &args.manifest_path, "a")?;
+        let output = args
+            .artifact_dir
+            .as_ref()
+            .context("missing managed artifact root")?
+            .join("apple");
+        let name = archive.file_name().context("missing archive name")?;
+        std::fs::create_dir_all(&output)?;
+        let staged = output.join(name);
+        std::fs::copy(&archive, &staged)?;
+        // Extract metadata from the actual archive that the consumer links.
+        return generate_apple_bindings(args, staged, output);
+    }
     let xcframework_out = args
         .apple_xcframework_out
         .clone()
@@ -1986,21 +2070,7 @@ fn build_apple(args: &BuildArgs) -> Result<()> {
 
     let out_dir = args.out_dir()?;
     let swift_bindings_dir = out_dir.join("swift");
-    std::fs::create_dir_all(&swift_bindings_dir)
-        .with_context(|| format!("creating Swift output dir {swift_bindings_dir}"))?;
-    generate(GenerateOptions {
-        languages: vec![TargetLanguage::Swift],
-        out_dir: swift_bindings_dir.clone(),
-        source: generation_source,
-        config_override: args.config.clone(),
-        crate_filter: args.crate_name.clone(),
-        metadata_no_deps: args.metadata_no_deps,
-        format: !args.no_format,
-        features: args.cargo_features.clone(),
-        all_features: false,
-        no_default_features: false,
-        target: None,
-    })?;
+    generate_apple_bindings(args, generation_source, swift_bindings_dir.clone())?;
 
     let headers_dir = out_dir.join("apple/headers");
     stage_swift_headers(&swift_bindings_dir, &headers_dir)?;
@@ -2947,18 +3017,9 @@ fn cargo_package_metadata(manifest_path: &Utf8Path) -> Result<CargoPackageMetada
         .targets
         .iter()
         .find(|target| {
-            target
-                .kind
-                .iter()
-                .any(|kind| kind.to_string() == "staticlib")
+            target.is_lib() || target.is_rlib() || target.is_cdylib() || target.is_staticlib()
         })
-        .or_else(|| {
-            package
-                .targets
-                .iter()
-                .find(|target| target.kind.iter().any(|kind| kind.to_string() == "lib"))
-        })
-        .with_context(|| format!("package {} has no lib/staticlib target", package.name))?;
+        .with_context(|| format!("package {} has no library target", package.name))?;
     Ok(CargoPackageMetadata {
         target_directory: Utf8PathBuf::from_path_buf(
             metadata.target_directory.clone().into_std_path_buf(),

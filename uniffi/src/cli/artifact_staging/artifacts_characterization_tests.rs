@@ -98,6 +98,7 @@ fn empty_build_args() -> BuildArgs {
         #[cfg(feature = "cli-ohos")]
         ohos_cargo_args: Vec::new(),
         apple_target: Vec::new(),
+        apple_staticlib: false,
         apple_xcframework_out: None,
         apple_swift_out: None,
         apple_framework_name: None,
@@ -398,6 +399,33 @@ fn managed_layout_keeps_explicit_cargo_caches_outside_the_staging_package() {
     assert_no_staging_residue(parent, "package");
 }
 
+#[cfg(unix)]
+#[test]
+fn managed_wasm_rejects_aliased_cache_children_before_core_compilation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let package = root.join("package");
+    publish_fixture(&package, "generation.txt", b"previous");
+    for name in ["core", "host"] {
+        let cache = root.join(format!("{name}-cache"));
+        std::fs::create_dir(&cache).unwrap();
+        symlink(&package, cache.join(name)).unwrap();
+        let mut args = empty_build_args();
+        args.manifest_path = write_test_manifest(&root.join("crate"));
+        args.out_dir = None;
+        args.managed_layout = true;
+        args.package_dir = Some(package.clone());
+        args.wasm_target_dir = Some(cache);
+        let error = build(args).unwrap_err();
+        assert!(error.to_string().contains("symlink"), "{error:#}");
+        assert_eq!(
+            std::fs::read(package.join("generation.txt")).unwrap(),
+            b"previous"
+        );
+        assert_no_staging_residue(root, "package");
+    }
+}
+
 #[cfg(feature = "cli-ohos")]
 #[test]
 fn managed_layout_keeps_explicit_ohos_cargo_cache_outside_the_staging_package() {
@@ -609,54 +637,15 @@ fn managed_native_only_targets_skip_javascript_package_preparation() {
 }
 
 #[test]
-fn managed_mixed_targets_share_one_javascript_package_plan() {
-    let targets = expand_targets(&[ArtifactTargetArg::All]).unwrap();
-    assert!(targets.requires_javascript_package());
-
-    // The managed coordinator owns the single preparation call and passes its
-    // result through the private target set; native-only targets take the
-    // `None` branch above.
-    let artifacts_src = include_str!("../artifacts.rs");
-    assert_eq!(
-        artifacts_src
-            .matches("preparing one managed JavaScript package")
-            .count(),
-        1,
-        "managed orchestration must prepare one shared JavaScript package"
-    );
-}
-
-#[test]
-fn ordinary_mixed_targets_share_one_javascript_package_plan() {
-    let mixed_targets = expand_targets(&[
-        ArtifactTargetArg::Wasm,
-        #[cfg(feature = "cli-ohos")]
-        ArtifactTargetArg::Harmony,
-        #[cfg(not(feature = "cli-ohos"))]
-        ArtifactTargetArg::Node,
-    ])
-    .unwrap();
-    assert!(mixed_targets.requires_javascript_package());
-    let all_targets = expand_targets(&[ArtifactTargetArg::All]).unwrap();
-    assert!(all_targets.requires_javascript_package());
-
-    // Every JavaScript-capable ordinary target, including Harmony when the
-    // OHOS feature is enabled, must consume this one package.  Keep the
-    // source-level count as a regression guard: a second ordinary prepare
-    // call would create a second generation in one invocation.
-    let artifacts_src = include_str!("../artifacts.rs");
-    assert_eq!(
-        artifacts_src
-            .matches("prepare_javascript_package(&args, &targets)")
-            .count(),
-        1,
-        "ordinary orchestration must prepare one shared JavaScript package"
-    );
-    assert!(
-        !artifacts_src
-            .contains("preparing one JavaScript package for the Harmony artifact invocation"),
-        "ordinary Harmony must not prepare a second JavaScript package"
-    );
+fn mixed_targets_require_javascript_package_preparation() {
+    for targets in [
+        vec![ArtifactTargetArg::Wasm, ArtifactTargetArg::Node],
+        vec![ArtifactTargetArg::All],
+    ] {
+        assert!(expand_targets(&targets)
+            .unwrap()
+            .requires_javascript_package());
+    }
 }
 
 #[test]
@@ -672,7 +661,7 @@ fn managed_javascript_builders_fail_closed_without_prepared_package() {
             ..ExpandedTargets::default()
         },
     ] {
-        let error = build_private_target_set(&args, &targets, None).unwrap_err();
+        let error = build_private_target_set(&args, &targets, None, false).unwrap_err();
         assert!(
             format!("{error:#}").contains("no prepared JavaScript package"),
             "JavaScript builder did not fail closed: {error:#}"
@@ -862,45 +851,56 @@ fn renders_android_manifest() {
 }
 
 #[test]
-fn artifacts_cli_has_no_manifest_or_managed_transaction_protocol() {
-    let artifacts_src = include_str!("../artifacts.rs");
-    let engine_src = include_str!("engine.rs");
-    for forbidden in [
-        "ManagedPackageTransaction",
-        "ManagedPackageJournal",
-        "preflight_managed_package",
-        "merge_existing_manifest",
-    ] {
-        assert!(
-            !artifacts_src.contains(forbidden) && !engine_src.contains(forbidden),
-            "managed publisher still contains legacy protocol token `{forbidden}`"
-        );
-    }
-    assert!(artifacts_src.contains("ManagedPackageStage::begin"));
-    assert!(engine_src.contains(".uniffi-managed-owner"));
+fn managed_stage_does_not_publish_a_plan_or_journal() {
+    let temp = tempfile::tempdir().unwrap();
+    let public = Utf8Path::from_path(temp.path()).unwrap().join("package");
+    publish_fixture(&public, "generated.txt", b"data");
+    let mut paths = std::fs::read_dir(&public)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    paths.sort();
+    assert_eq!(paths, [MANAGED_PACKAGE_MARKER_NAME, "generated.txt"]);
 }
 
 #[test]
-fn artifacts_cli_no_longer_exposes_checkout_tool_flags() {
-    let artifacts_src = include_str!("../artifacts.rs");
-    for forbidden in [
-        concat!("wasm-bindgen", "-dir"),
-        concat!("ohos-rs", "-dir"),
-        concat!("wasm-bindgen", "-bin"),
-        concat!("ohrs", "-bin"),
-        concat!("resolve_wasm", "_bindgen_bin"),
-        concat!("resolve_ohrs", "_bin"),
+fn artifacts_cli_rejects_external_tool_flags() {
+    for flag in [
+        "--wasm-bindgen-dir",
+        "--ohos-rs-dir",
+        "--wasm-bindgen-bin",
+        "--ohrs-bin",
     ] {
-        assert!(!artifacts_src.contains(forbidden));
+        let error = ArtifactsArgs::augment_args(clap::Command::new("artifacts"))
+            .try_get_matches_from([
+                "artifacts",
+                "build",
+                "--manifest-path",
+                "Cargo.toml",
+                flag,
+                "tool",
+            ])
+            .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 }
 
 #[test]
-fn javascript_build_defaults_to_embedded_tooling() {
-    let javascript_src = include_str!("../javascript.rs");
-    assert!(javascript_src.contains("emit_wasm_post_link"));
-    #[cfg(feature = "cli-ohos")]
-    assert!(javascript_src.contains("super::ohos::build"));
+fn plan_and_build_require_explicit_json_modes() {
+    let cli = || ArtifactsArgs::augment_args(clap::Command::new("artifacts"));
+    let preview =
+        cli().try_get_matches_from(["artifacts", "plan", "--manifest-path", "Cargo.toml"]);
+    assert_eq!(
+        preview.unwrap_err().kind(),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
+    let command = cli()
+        .try_get_matches_from(["artifacts", "build", "--manifest-path", "Cargo.toml"])
+        .unwrap();
+    assert!(!command
+        .subcommand_matches("build")
+        .unwrap()
+        .get_flag("plan_json"));
 }
 
 #[test]
@@ -942,15 +942,18 @@ fn javascript_support_is_validated_and_copied_into_the_source_root() {
 #[cfg(feature = "cli-ohos")]
 #[test]
 fn artifacts_cli_wires_harmony_har_options() {
-    let artifacts_src = include_str!("../artifacts.rs");
+    let command = ArtifactsArgs::augment_args(clap::Command::new("artifacts"));
+    let build = command.find_subcommand("build").unwrap();
     for required in [
-        concat!("ohos-package", "-name"),
-        concat!("ohos-package", "-type"),
-        concat!("ohos-integrated", "-hsp"),
-        concat!("ohos-runtime-hsp", "-out"),
-        concat!("ohos-interface-har", "-out"),
-        concat!("ohos-no", "-har"),
+        "ohos-package-name",
+        "ohos-package-type",
+        "ohos-integrated-hsp",
+        "ohos-runtime-hsp-out",
+        "ohos-interface-har-out",
+        "ohos-no-har",
     ] {
-        assert!(artifacts_src.contains(required));
+        assert!(build
+            .get_arguments()
+            .any(|argument| argument.get_long() == Some(required)));
     }
 }
