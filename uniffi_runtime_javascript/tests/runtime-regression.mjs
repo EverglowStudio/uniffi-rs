@@ -200,6 +200,11 @@ import assert from "node:assert/strict";
   assert.deepEqual([...bytes], [0, 7, 7, 0]);
   assert.equal(fill(bytes.subarray(2, 2)), 0);
   const shared = new Uint8Array(new SharedArrayBuffer(2));
+  const independent = liftValue(shared, scalar("Bytes"));
+  shared[0] = 42;
+  assert.ok(independent.buffer instanceof ArrayBuffer);
+  assert.equal(independent[0], 0);
+  assert.equal(liftValue(bytes, scalar("Bytes")), bytes);
   const detached = new Uint8Array(2);
   structuredClone(detached.buffer, {transfer: [detached.buffer]});
   for (const invalid of [shared, detached, new Uint8ClampedArray(1), Object.create(Uint8Array.prototype)]) {

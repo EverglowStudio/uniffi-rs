@@ -1684,7 +1684,11 @@ function liftPrimitive(value, name) {
     return result;
   }
   if (name === "Bytes") {
-    if (value instanceof Uint8Array) return value;
+    if (value instanceof Uint8Array) {
+      // The declaration promises an ordinary ArrayBuffer even for adapters
+      // backed by shared memory. Native and Wasm results need no extra copy.
+      return typedArrayBuffer.call(value) instanceof ArrayBuffer ? value : new Uint8Array(value);
+    }
     // Electron contextBridge serializes a backend Uint8Array as an Array.
     if (Array.isArray(value) && value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
       return Uint8Array.from(value);

@@ -1735,6 +1735,7 @@ fn render_component_declaration(
 ) -> Result<String, FacadeError> {
     let mut out = String::new();
     let extension = "js";
+    let byte_types = byte_containers(ast);
     let options_type = call_options_type_name(ast, component.id);
     let options_import = if options_type == "CallOptions" {
         options_type.clone()
@@ -1791,7 +1792,7 @@ fn render_component_declaration(
         let return_type = operation
             .return_type
             .as_ref()
-            .map(|ty| render_public_type(ast, ty))
+            .map(|ty| render_type_with_bytes(ast, ty, &byte_types, OWNED_BYTES))
             .unwrap_or_else(|| "void".to_owned());
         let return_type = if operation.async_kind == AsyncKind::Async {
             format!("Promise<{return_type}>")
@@ -1841,7 +1842,7 @@ fn render_component_declaration(
                 let return_type = operation
                     .return_type
                     .as_ref()
-                    .map(|ty| render_public_type(ast, ty))
+                    .map(|ty| render_type_with_bytes(ast, ty, &byte_types, OWNED_BYTES))
                     .unwrap_or_else(|| "void".to_owned());
                 let return_type = if operation.async_kind == AsyncKind::Async {
                     format!("Promise<{return_type}>")
@@ -1886,7 +1887,7 @@ fn render_component_declaration(
         .iter()
         .filter(|ty| ty.source_key.component().namespace() == component.namespace)
     {
-        render_type_declaration(ast, ty, &mut out)?;
+        render_type_declaration(ast, ty, &byte_types, &mut out)?;
     }
     out.push_str(&format!("export {{ UniffiError }};\nexport type {{ {options_import} }} from \"../../shared/uniffi_runtime.js\";\n"));
     Ok(out)
@@ -1901,20 +1902,66 @@ fn value_operations<'a>(ast: &'a PublicAst, ty: &AstType) -> Vec<&'a AstOperatio
         .collect()
 }
 
+// Only parameterize DTOs that can contain bytes. Propagate through references
+// to a fixed point so recursive records and payload enums cannot loop.
+fn byte_containers(ast: &PublicAst) -> BTreeSet<TypeSourceKey> {
+    let mut found = BTreeSet::new();
+    loop {
+        let count = found.len();
+        for ty in &ast.types {
+            if found.contains(&ty.source_key) {
+                continue;
+            }
+            let has_bytes = |field: &AstField| {
+                let mut contains = false;
+                field.ty.visit(&mut |ty| {
+                    contains |= match ty {
+                        ValueType::Scalar(ScalarType::Bytes) => true,
+                        ValueType::Named(key) => found.contains(key),
+                        _ => false,
+                    }
+                });
+                contains
+            };
+            let contains = match &ty.kind {
+                AstTypeKind::Record { fields } => fields.iter().any(has_bytes),
+                AstTypeKind::Enum { variants } => variants
+                    .iter()
+                    .flat_map(|variant| &variant.fields)
+                    .any(has_bytes),
+                _ => false,
+            };
+            if contains {
+                found.insert(ty.source_key.clone());
+            }
+        }
+        if found.len() == count {
+            return found;
+        }
+    }
+}
+
 fn render_type_declaration(
     ast: &PublicAst,
     ty: &AstType,
+    byte_types: &BTreeSet<TypeSourceKey>,
     out: &mut String,
 ) -> Result<(), FacadeError> {
+    let bytes = if byte_types.contains(&ty.source_key) {
+        "<__Bytes extends Uint8Array = Uint8Array>"
+    } else {
+        ""
+    };
+    let field_type = |field: &AstField| render_type_with_bytes(ast, &field.ty, byte_types, "__Bytes");
     match &ty.kind {
         AstTypeKind::Record { fields } => {
-            out.push_str(&format!("export interface {} {{\n", ty.name));
+            out.push_str(&format!("export interface {}{bytes} {{\n", ty.name));
             for field in fields {
                 out.push_str(&format!(
                     "  {}{}: {};\n",
                     field.name,
                     if field.default.is_some() { "?" } else { "" },
-                    render_public_type(ast, &field.ty)
+                    field_type(field)
                 ));
             }
             out.push_str("}\n");
@@ -1931,7 +1978,7 @@ fn render_type_declaration(
                         .join(" | ")
                 ));
             } else {
-                out.push_str(&format!("export type {} =\n", ty.name));
+                out.push_str(&format!("export type {}{bytes} =\n", ty.name));
                 for (index, variant) in variants.iter().enumerate() {
                     let fields = if variant.fields.is_empty() {
                         format!("{{ readonly tag: \"{}\" }}", variant.name)
@@ -1943,7 +1990,7 @@ fn render_type_declaration(
                                 format!(
                                     "readonly {}: {}",
                                     field.name,
-                                    render_public_type(ast, &field.ty)
+                                    field_type(field)
                                 )
                             })
                             .collect::<Vec<_>>()
@@ -2067,7 +2114,7 @@ fn render_type_declaration(
                         format!(
                             "{}: {}",
                             argument.name,
-                            render_argument_type(ast, argument)
+                            render_type_with_bytes(ast, &argument.ty, byte_types, OWNED_BYTES)
                         )
                     })
                     .collect::<Vec<_>>()
@@ -2119,7 +2166,7 @@ fn render_type_declaration(
                 let return_type = operation
                     .return_type
                     .as_ref()
-                    .map(|value| render_public_type(ast, value))
+                    .map(|value| render_type_with_bytes(ast, value, byte_types, OWNED_BYTES))
                     .unwrap_or_else(|| "void".to_owned());
                 let return_type = if operation.async_kind == AsyncKind::Async {
                     format!("Promise<{return_type}>")
@@ -2177,7 +2224,7 @@ fn render_type_declaration(
         AstTypeKind::Callback => {
             out.push_str(&format!("export interface {} {{\n", ty.name));
             for operation in ast.operations.iter().filter(|operation| matches!(operation.source_key.owner(), OperationOwner::Callback(key) if key == &ty.source_key && operation.kind == OperationKind::CallbackMethod)) {
-                let args = operation.arguments.iter().map(|argument| format!("{}: {}", argument.name, render_argument_type(ast, argument))).collect::<Vec<_>>().join(", ");
+                let args = operation.arguments.iter().map(|argument| format!("{}: {}", argument.name, render_type_with_bytes(ast, &argument.ty, byte_types, OWNED_BYTES))).collect::<Vec<_>>().join(", ");
                 let return_type = operation.return_type.as_ref().map(|value| render_public_type(ast, value)).unwrap_or_else(|| "void".to_owned());
                 let return_type = if operation.async_kind == AsyncKind::Async { format!("Promise<{return_type}>") } else { return_type };
                 out.push_str(&format!("  {}({}): {};\n", operation.name, args, return_type));
@@ -2188,20 +2235,32 @@ fn render_type_declaration(
     Ok(())
 }
 
+const OWNED_BYTES: &str = "Uint8Array<ArrayBuffer>";
+
 fn render_argument_type(ast: &PublicAst, argument: &AstArgument) -> String {
     if argument.ownership == Ownership::BorrowedMut {
-        "Uint8Array<ArrayBuffer>".to_owned()
+        OWNED_BYTES.to_owned()
     } else {
         render_public_type(ast, &argument.ty)
     }
 }
 
 fn render_public_type(ast: &PublicAst, ty: &ValueType) -> String {
+    render_type_with_bytes(ast, ty, &BTreeSet::new(), "Uint8Array")
+}
+
+fn render_type_with_bytes(
+    ast: &PublicAst,
+    ty: &ValueType,
+    byte_types: &BTreeSet<TypeSourceKey>,
+    bytes: &str,
+) -> String {
+    let nested = |ty: &ValueType| render_type_with_bytes(ast, ty, byte_types, bytes);
     match ty {
         ValueType::Scalar(scalar) => match scalar {
             ScalarType::Bool => "boolean".to_owned(),
             ScalarType::I64 | ScalarType::U64 => "bigint".to_owned(),
-            ScalarType::Bytes => "Uint8Array".to_owned(),
+            ScalarType::Bytes => bytes.to_owned(),
             ScalarType::String => "string".to_owned(),
             _ => "number".to_owned(),
         },
@@ -2211,21 +2270,27 @@ fn render_public_type(ast: &PublicAst, ty: &ValueType) -> String {
             .types
             .iter()
             .find(|candidate| candidate.source_key == *key)
-            .map(|candidate| candidate.name.clone())
+            .map(|candidate| {
+                if byte_types.contains(key) {
+                    format!("{}<{bytes}>", candidate.name)
+                } else {
+                    candidate.name.clone()
+                }
+            })
             .unwrap_or_else(|| "never".to_owned()),
-        ValueType::Optional(inner) => format!("{} | null", render_public_type(ast, inner)),
-        ValueType::Sequence(inner) => format!("Array<{}>", render_public_type(ast, inner)),
+        ValueType::Optional(inner) => format!("{} | null", nested(inner)),
+        ValueType::Sequence(inner) => format!("Array<{}>", nested(inner)),
         ValueType::Map(key, value) => format!(
             "Map<{}, {}>",
-            render_public_type(ast, key),
-            render_public_type(ast, value)
+            nested(key),
+            nested(value)
         ),
-        ValueType::Set(inner) => format!("Set<{}>", render_public_type(ast, inner)),
+        ValueType::Set(inner) => format!("Set<{}>", nested(inner)),
         ValueType::InputStream { item: inner, .. } => {
-            format!("UniFfiInputStream<{}>", render_public_type(ast, inner))
+            format!("UniFfiInputStream<{}>", nested(inner))
         }
         ValueType::OutputStream { item: inner, .. } => {
-            format!("UniFfiStream<{}>", render_public_type(ast, inner))
+            format!("UniFfiStream<{}>", nested(inner))
         }
     }
 }
@@ -2430,7 +2495,7 @@ mod tests {
         let declaration = render_component_declaration(&ast, &ast.components[0]).unwrap();
         assert!(declaration.contains("CallOptions as __CallOptions"));
         assert!(declaration.contains(
-            "echo(options: CallOptions, _options?: __CallOptions): Promise<CallOptions>"
+            "echo(options: CallOptions, _options?: __CallOptions): Promise<CallOptions<Uint8Array<ArrayBuffer>>>"
         ));
         let root = std::env::temp_dir().join(format!(
             "uniffi-call-options-{}",
@@ -2451,6 +2516,11 @@ declare const api: Namespace;
 const business: CallOptions = { scores: new Map(), avatar: null };
 const invocation: InvocationOptions = { signal: new AbortController().signal };
 const result: Promise<CallOptions> = api.echo(business, invocation);
+const input = { scores: new Map(), avatar: new Uint8Array(new SharedArrayBuffer(1)) };
+const bytes: Uint8Array<ArrayBuffer> | null | undefined = (await api.echo(input, invocation)).avatar;
+if (bytes) new Blob([bytes]);
+// @ts-expect-error shared input is not an owned byte result
+const shared: Uint8Array<ArrayBuffer> = input.avatar;
 // @ts-expect-error business data cannot be passed as cancellation options
 api.echo(business, business);
 "#).unwrap();
@@ -2500,7 +2570,7 @@ api.echo(business, business);
         }
         let declaration = render_component_declaration(&ast, &ast.components[0]).unwrap();
         assert!(
-            declaration.contains("echo(value?: string, options?: CallOptions): Promise<Profile>")
+            declaration.contains("echo(value?: string, options?: CallOptions): Promise<Profile<Uint8Array<ArrayBuffer>>>")
         );
         assert!(declaration.contains(
             "readonly newService: (value?: string, options?: CallOptions) => Promise<Service>"
