@@ -41,17 +41,23 @@ fn package_root_emits_required_host_crate_tree() {
         "wasm-bindgen = \"=0.2.126\"",
         "wasm-bindgen-futures = \"=0.4.76\"",
         "js-sys = \"=0.3.103\"",
-        "wasm-bindgen-uniffi-engine = { git = \"https://github.com/EverglowStudio/wasm-bindgen.git\", rev = \"192d5272182776f8d5f7c605611414e2b4435701\" }",
     ] {
         assert!(
             wasm_toml.contains(required),
             "wasm Cargo.toml must unify crates.io bindgen dependencies with the engine source; missing `{required}`:\n{wasm_toml}"
         );
     }
-    assert!(
-        !wasm_toml.contains("[patch.crates-io]"),
-        "generated Wasm hosts must not persist a workspace patch table:\n{wasm_toml}"
-    );
+    let generated: toml::Table = toml::from_str(&wasm_toml).unwrap();
+    let manifest: toml::Table = toml::from_str(include_str!(
+        "../../../uniffi_bindgen_javascript/Cargo.toml"
+    )).unwrap();
+    let engine = &manifest["dependencies"]["wasm_bindgen_uniffi_engine"];
+    for key in ["git", "rev"] {
+        assert_eq!(generated["dependencies"]["wasm-bindgen-uniffi-engine"][key], engine[key]);
+        for name in ["wasm-bindgen", "wasm-bindgen-futures", "js-sys"] {
+            assert_eq!(generated["patch"]["crates-io"][name][key], engine[key]);
+        }
+    }
     assert!(
         wasm_toml.contains("arithmetical = { package = \"uniffi-example-arithmetic\", path ="),
         "wasm Cargo.toml should path-depend on core crate, got:\n{wasm_toml}"

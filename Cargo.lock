@@ -2334,6 +2334,7 @@ dependencies = [
  "fs2",
  "serde_json",
  "tempfile",
+ "toml 1.1.0+spec-1.1.0",
  "uniffi_bindgen",
  "uniffi_bindgen_javascript",
  "uniffi_js_abi",

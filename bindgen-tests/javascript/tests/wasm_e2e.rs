@@ -15,11 +15,18 @@ const EMPTY_GENERATED_FILES: &[(&str, &str)] = &[];
 // Keep every temporary shim on the same revision as the package host crate;
 // mixing crates.io's older runtime with the generated ABI shims leaves helper
 // symbols such as `ensure_unwind_safe` unavailable at compile time.
-const WASM_BINDGEN_DEPENDENCIES: &str = concat!(
-    "wasm-bindgen = { git = \"https://github.com/EverglowStudio/wasm-bindgen.git\", rev = \"192d5272182776f8d5f7c605611414e2b4435701\", package = \"wasm-bindgen\" }\n",
-    "wasm-bindgen-futures = { git = \"https://github.com/EverglowStudio/wasm-bindgen.git\", rev = \"192d5272182776f8d5f7c605611414e2b4435701\", package = \"wasm-bindgen-futures\" }\n",
-    "js-sys = { git = \"https://github.com/EverglowStudio/wasm-bindgen.git\", rev = \"192d5272182776f8d5f7c605611414e2b4435701\", package = \"js-sys\" }\n",
-);
+fn wasm_bindgen_dependencies() -> String {
+    let manifest: toml::Table = toml::from_str(include_str!(
+        "../../../uniffi_bindgen_javascript/Cargo.toml"
+    )).unwrap();
+    let engine = &manifest["dependencies"]["wasm_bindgen_uniffi_engine"];
+    let git = &engine["git"];
+    let rev = &engine["rev"];
+    ["wasm-bindgen", "wasm-bindgen-futures", "js-sys"]
+        .iter()
+        .map(|name| format!("{name} = {{ git = {git}, rev = {rev}, package = {name:?} }}\n"))
+        .collect()
+}
 
 // Wasm glue generation is intentionally performed by the generated package's
 // pinned post-link engine in this test process. Keep every child command on a
@@ -199,7 +206,7 @@ crate-type = ["cdylib"]
 uniffi = {{ path = {uniffi_path:?}, features = ["async-runtime", "wasm-unstable-single-threaded"] }}
 wasm_scalar = {{ path = "../biz" }}
 "#,
-            WASM_BINDGEN_DEPENDENCIES = WASM_BINDGEN_DEPENDENCIES,
+            WASM_BINDGEN_DEPENDENCIES = wasm_bindgen_dependencies(),
             uniffi_path = workspace_root().join("uniffi").as_str(),
         ),
     )
@@ -207,7 +214,7 @@ wasm_scalar = {{ path = "../biz" }}
     // Isolate from any parent workspace so the temp crates build standalone.
     std::fs::write(
         root.join("Cargo.toml"),
-        format!("[workspace]\nmembers = [\"biz\", \"shim\"]\nresolver = \"3\"\n\n[patch.crates-io]\n{WASM_BINDGEN_DEPENDENCIES}"),
+        format!("[workspace]\nmembers = [\"biz\", \"shim\"]\nresolver = \"3\"\n\n[patch.crates-io]\n{}", wasm_bindgen_dependencies()),
     )
     .unwrap();
 
@@ -2652,7 +2659,7 @@ async-trait = "0.1"
 {name} = {{ path = "../biz" }}
 {extra}
 "#,
-            WASM_BINDGEN_DEPENDENCIES = WASM_BINDGEN_DEPENDENCIES,
+            WASM_BINDGEN_DEPENDENCIES = wasm_bindgen_dependencies(),
             extra = spec.shim_deps,
             uniffi_dep = uniffi_dep,
         ),
@@ -2667,7 +2674,7 @@ async-trait = "0.1"
     }
     std::fs::write(
         root.join("Cargo.toml"),
-        format!("[workspace]\nmembers = [\"biz\", \"shim\"]\nresolver = \"3\"\n\n[patch.crates-io]\n{WASM_BINDGEN_DEPENDENCIES}"),
+        format!("[workspace]\nmembers = [\"biz\", \"shim\"]\nresolver = \"3\"\n\n[patch.crates-io]\n{}", wasm_bindgen_dependencies()),
     )
     .unwrap();
 

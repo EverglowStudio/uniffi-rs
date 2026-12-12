@@ -528,6 +528,7 @@ fn render_host_crate(
     let dependency_text = render_host_dependencies(plan, &logical_crate_root)?;
     let uniffi_dep = render_uniffi_dependency(plan.meta.uniffi_dep.as_ref(), &logical_crate_root)?;
     let native_include = relative_path(&src_root, Utf8Path::new(native_path));
+    let (git, rev) = engine_source(flavor)?;
     let (dependencies, build_dependencies, crate_type) = match flavor {
         "wasm" => (
             format!(
@@ -537,7 +538,7 @@ fn render_host_crate(
                  wasm-bindgen-futures = \"=0.4.76\"\n\
                  js-sys = \"=0.3.103\"\n\
                  web-sys = {{ version = \"=0.3.103\", default-features = false }}\n\
-                 wasm-bindgen-uniffi-engine = {{ git = \"https://github.com/EverglowStudio/wasm-bindgen.git\", rev = \"{WASM_REV}\" }}\n"
+                 wasm-bindgen-uniffi-engine = {{ git = {git:?}, rev = {rev:?} }}\n"
             ),
             String::new(),
             "[\"cdylib\", \"rlib\"]",
@@ -546,22 +547,22 @@ fn render_host_crate(
             format!(
                 "{dependency_text}{uniffi_dep}async-trait = \"0.1\"\n\
                  futures-channel = \"0.3\"\n\
-                 napi = {{ git = \"https://github.com/EverglowStudio/napi-rs.git\", rev = \"{NAPI_REV}\", package = \"napi\", default-features = false, features = [\"napi8\", \"tokio_rt\"] }}\n\
-                 napi-derive = {{ git = \"https://github.com/EverglowStudio/napi-rs.git\", rev = \"{NAPI_REV}\", package = \"napi-derive\", features = [\"type-def\"] }}\n\
-                 napi-uniffi-engine = {{ git = \"https://github.com/EverglowStudio/napi-rs.git\", rev = \"{NAPI_REV}\" }}\n"
+                 napi = {{ git = {git:?}, rev = {rev:?}, package = \"napi\", default-features = false, features = [\"napi8\", \"tokio_rt\"] }}\n\
+                 napi-derive = {{ git = {git:?}, rev = {rev:?}, package = \"napi-derive\", features = [\"type-def\"] }}\n\
+                 napi-uniffi-engine = {{ git = {git:?}, rev = {rev:?} }}\n"
             ),
-            format!("napi-build = {{ git = \"https://github.com/EverglowStudio/napi-rs.git\", rev = \"{NAPI_REV}\", package = \"napi-build\" }}\n"),
+            format!("napi-build = {{ git = {git:?}, rev = {rev:?}, package = \"napi-build\" }}\n"),
             "[\"cdylib\"]",
         ),
         "ohos" => (
             format!(
                 "{dependency_text}{uniffi_dep}async-trait = \"0.1\"\n\
                  futures-channel = \"0.3\"\n\
-                 napi-ohos = {{ git = \"https://github.com/EverglowStudio/ohos-rs.git\", rev = \"{OHOS_REV}\", package = \"napi-ohos\", default-features = false, features = [\"napi8\", \"tokio_rt\"] }}\n\
-                 napi-derive-ohos = {{ git = \"https://github.com/EverglowStudio/ohos-rs.git\", rev = \"{OHOS_REV}\", package = \"napi-derive-ohos\", features = [\"strict\", \"type-def\"] }}\n\
-                 napi-ohos-uniffi-engine = {{ git = \"https://github.com/EverglowStudio/ohos-rs.git\", rev = \"{OHOS_REV}\" }}\n"
+                 napi-ohos = {{ git = {git:?}, rev = {rev:?}, package = \"napi-ohos\", default-features = false, features = [\"napi8\", \"tokio_rt\"] }}\n\
+                 napi-derive-ohos = {{ git = {git:?}, rev = {rev:?}, package = \"napi-derive-ohos\", features = [\"strict\", \"type-def\"] }}\n\
+                 napi-ohos-uniffi-engine = {{ git = {git:?}, rev = {rev:?} }}\n"
             ),
-            format!("napi-build-ohos = {{ git = \"https://github.com/EverglowStudio/ohos-rs.git\", rev = \"{OHOS_REV}\", package = \"napi-build-ohos\" }}\n"),
+            format!("napi-build-ohos = {{ git = {git:?}, rev = {rev:?}, package = \"napi-build-ohos\" }}\n"),
             "[\"cdylib\"]",
         ),
         _ => bail!("unsupported generated host flavor `{flavor}`"),
@@ -593,9 +594,24 @@ fn render_host_crate(
     Ok(files)
 }
 
-const NAPI_REV: &str = "b97cdf72ea8f602079ed161de6eb6745b14540b2";
-const WASM_REV: &str = "192d5272182776f8d5f7c605611414e2b4435701";
-const OHOS_REV: &str = "bdbb03ed75f283b4b1ac2ca937a4c4f139df35df";
+// Embed the generator's own manifest, never a consumer's checkout or the
+// process working directory. A generated host must match its post-link engine.
+fn engine_source(flavor: &str) -> Result<(&'static str, &'static str)> {
+    static MANIFEST: std::sync::LazyLock<toml::Table> = std::sync::LazyLock::new(|| {
+        toml::from_str(include_str!("../Cargo.toml")).expect("valid generator manifest")
+    });
+    let name = match flavor {
+        "wasm" => "wasm_bindgen_uniffi_engine",
+        "napi" => "napi_uniffi_engine",
+        "ohos" => "napi_ohos_uniffi_engine",
+        _ => bail!("unsupported generated host flavor `{flavor}`"),
+    };
+    let dep = &MANIFEST["dependencies"][name];
+    Ok((
+        dep.get("git").and_then(toml::Value::as_str).context("engine git source")?,
+        dep.get("rev").and_then(toml::Value::as_str).context("engine revision")?,
+    ))
+}
 
 // Cargo applies patches only from the outermost workspace. Generated hosts
 // are independent workspaces, so carry the source workspace's manifest patches
@@ -651,16 +667,12 @@ fn render_host_patches(
     // Shared timers and tasks must use the engine's wasm-bindgen family.
     // Identical declarations coalesce; a different source pin is an error.
     if flavor == "wasm" {
+        let (git, rev) = engine_source(flavor)?;
         let registry = patches.entry("crates-io".to_owned()).or_default();
         for name in ["wasm-bindgen", "wasm-bindgen-futures", "js-sys"] {
             let required = toml::Value::Table(toml::Table::from_iter([
-                (
-                    "git".to_owned(),
-                    toml::Value::String(
-                        "https://github.com/EverglowStudio/wasm-bindgen.git".to_owned(),
-                    ),
-                ),
-                ("rev".to_owned(), toml::Value::String(WASM_REV.to_owned())),
+                ("git".to_owned(), toml::Value::String(git.to_owned())),
+                ("rev".to_owned(), toml::Value::String(rev.to_owned())),
             ]));
             if let Some(existing) = registry.get(name) {
                 if existing != &required {
@@ -1322,9 +1334,8 @@ mod tests {
     fn identical_builtin_patch_is_emitted_once_and_merge_order_is_stable() {
         let source = Utf8Path::new("/work/demo");
         let host = source.join("target/hosts/wasm");
-        let dependency = format!(
-            "{{ git = \"https://github.com/EverglowStudio/wasm-bindgen.git\", rev = \"{WASM_REV}\" }}"
-        );
+        let (git, rev) = engine_source("wasm").unwrap();
+        let dependency = format!("{{ git = {git:?}, rev = {rev:?} }}");
         let first = format!(
             "[patch.crates-io]\nwasm-bindgen = {dependency}\nother = {{ path = \"vendor/other\" }}\n"
         );
@@ -1344,7 +1355,7 @@ mod tests {
         let manifest: toml::Table = toml::from_str(&output).unwrap();
         let registry = manifest["patch"]["crates-io"].as_table().unwrap();
         assert_eq!(registry.len(), 4);
-        assert_eq!(registry["wasm-bindgen"]["rev"].as_str(), Some(WASM_REV));
+        assert_eq!(registry["wasm-bindgen"]["rev"].as_str(), Some(engine_source("wasm").unwrap().1));
     }
 
     #[test]
@@ -1375,7 +1386,7 @@ mod tests {
         let registry = sources["crates-io"].as_table().unwrap();
         assert_eq!(registry.len(), 3);
         for name in ["wasm-bindgen", "wasm-bindgen-futures", "js-sys"] {
-            assert_eq!(registry[name]["rev"].as_str(), Some(WASM_REV));
+            assert_eq!(registry[name]["rev"].as_str(), Some(engine_source("wasm").unwrap().1));
             assert_eq!(
                 registry[name]["git"].as_str(),
                 Some("https://github.com/EverglowStudio/wasm-bindgen.git")
