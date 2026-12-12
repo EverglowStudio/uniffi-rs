@@ -367,6 +367,9 @@ pub fn normalize(input: BindingInput<'_>) -> Result<NormalizedPackage, FrontendE
                 .close_methods
                 .insert(type_id_by_key[owner], operation.id);
         }
+        if config.is_cleanup(owner.name(), method) {
+            resolved_config.lifecycle.cleanup_methods.insert(operation.id);
+        }
         if config.is_owned(owner.name(), method) {
             resolved_config.lifecycle.owned_methods.insert(operation.id);
         }

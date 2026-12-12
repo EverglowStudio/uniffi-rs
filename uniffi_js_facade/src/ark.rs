@@ -1152,7 +1152,11 @@ fn render_object_classes(model: &Model<'_>) -> String {
                 .map(|argument| argument.name.clone())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let args = append_call_options(operation, args, false);
+            let args = if model.ast.lifecycle.cleanup_methods.contains(&operation.id) {
+                args
+            } else {
+                append_call_options(operation, args, false)
+            };
             let call_args = if args.is_empty() {
                 String::new()
             } else {

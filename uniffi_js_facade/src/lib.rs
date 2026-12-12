@@ -1183,7 +1183,7 @@ fn render_descriptors(
             .map(|candidate| candidate.id.index().to_string())
             .unwrap_or_else(|| "null".to_owned());
         out.push_str(&format!(
-            "\"{}\":{{componentId:{},name:\"{}\",id:{},kind:\"{:?}\",async:{},receiver:{},receiverType:{},receiverTypeId:{},surface:\"{}\",ownerSurface:\"{}\",ownerType:{},ownerTypeId:{},valueSelf:{},public:{},objectType:{},resourceClose:{},owned:{},cached:{},args:[",
+            "\"{}\":{{componentId:{},name:\"{}\",id:{},kind:\"{:?}\",async:{},receiver:{},receiverType:{},receiverTypeId:{},surface:\"{}\",ownerSurface:\"{}\",ownerType:{},ownerTypeId:{},valueSelf:{},public:{},objectType:{},resourceClose:{},owned:{},cached:{},cleanup:{},args:[",
             operation.id.index(),
             operation.component_id.index(),
             escape_js(&operation.name),
@@ -1221,7 +1221,8 @@ fn render_descriptors(
                 .unwrap_or_else(|| "null".to_owned()),
             ast.lifecycle.close_methods.values().any(|id| *id == operation.id),
             ast.lifecycle.owned_methods.contains(&operation.id),
-            ast.lifecycle.cached_methods.contains(&operation.id)
+            ast.lifecycle.cached_methods.contains(&operation.id),
+            ast.lifecycle.cleanup_methods.contains(&operation.id)
         ));
         for (index, argument) in operation.arguments.iter().enumerate() {
             if index != 0 {

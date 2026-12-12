@@ -1130,6 +1130,7 @@ mod tests {
 close_methods = { Client = "close", View = "close" }
 owned_methods = ["Client.service", "Client.conversation", "Client.view"]
 cached_methods = ["Client.service"]
+cleanup_methods = ["Client.acknowledge"]
 [bindings.javascript]
 wasmPlatformExports = ["PlatformStorage"]
 "#,
@@ -1148,6 +1149,7 @@ wasmPlatformExports = ["PlatformStorage"]
                 Service service();
                 Service conversation(string id);
                 View view();
+                [Async] u32 acknowledge(u32 number);
                 [Async] Snapshot close();
             };
             "#,
@@ -1302,6 +1304,7 @@ export function __uniffi_backend_factory() {{ return {{
   async invokeAsync(id, args) {{
     if(callControl.operations.includes(id)) calls.push(args.at(-1));
     if(id==={construct}) return 10;
+    if(id==={ack}) return args[1];
     if(id==={late_events}) return new Promise(resolve => {{ resolveLateFactory = resolve; }});
     if(id==={close}) {{ resources++; return {{ revision: 9, title: "drained" }}; }} throw Error("unexpected async "+id);
   }},
@@ -1309,7 +1312,7 @@ export function __uniffi_backend_factory() {{ return {{
   releaseOutputStream() {{ streamReleases++; }},
   releaseObject(handle) {{ objectReleases.push(handle); releases++; }}, close() {{ closes++; }}
 }}; }}
-"#, call_control=render_call_control(&package), service=ids["service"],name=ids["name"],version=ids["version"], construct=constructor.id.index(),close=ids["close"],late_events=ids["Client.late_events"])).unwrap();
+"#, call_control=render_call_control(&package), service=ids["service"],name=ids["name"],version=ids["version"], construct=constructor.id.index(),ack=ids["Client.acknowledge"],close=ids["close"],late_events=ids["Client.late_events"])).unwrap();
         std::fs::write(root.join("check.mjs"), format!(r#"
 import assert from 'node:assert/strict';
 import * as business from './browser/index.js';
@@ -1362,13 +1365,14 @@ if (process.argv[2]==='fail') {{
   assert.equal(service.name(),'service');
   assert.equal('dispose' in client,false); assert.equal(Symbol.dispose in client,false);
   const aborted = new AbortController(); aborted.abort();
+  assert.equal(await client.acknowledge(71, {{signal:aborted.signal}}), 71);
   const closing=client.close({{signal:aborted.signal}}); assert.equal(closing,client.close());
   const report=await closing;
   assert.deepEqual(report, {{revision:9, title:'drained'}});
   assert.equal(await client.close(), report);
   assert.equal(await client[Symbol.asyncDispose](), undefined);
   assert.equal(glue.resources,1); assert.equal(glue.releases,2); assert.equal(glue.closes,0);
-  assert.deepEqual(glue.controls,[["create"]]); assert.deepEqual(glue.calls,[1,2]);
+  assert.deepEqual(glue.controls,[["create"]]); assert.deepEqual(glue.calls,[1,2,3]);
   assert.throws(()=>client.service(),{{errorName:'UniffiObjectClosed'}});
   await platform.close(); assert.equal(glue.closes,1);
 }}

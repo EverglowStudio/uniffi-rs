@@ -36,6 +36,7 @@ const backend = {
     if (id === streams.events.next || id === streams.lateEvents.next) return new platform.ArkValueResult(snapshotStep(7));
     if (id === streams.events.cancel || id === streams.lateEvents.cancel) { streamCancels.push(args[0]); return new platform.ArkValueResult(null); }
     if (id === fixture.construct) return new platform.ArkValueResult(next++);
+    if (id === ids['Client.acknowledge']) return new platform.ArkValueResult(args[1]);
     if (id === ids['Service.work']) {
       const pending = deferred(); work.set(args[0], pending);
       await pending.promise; return new platform.ArkValueResult('finished');
@@ -88,6 +89,7 @@ const session = new platform.BackendSession(backend, undefined, {callControl:fix
   const late = assert.rejects(client.lateEvents(), {errorName:'UniffiObjectClosed'});
   gate = deferred();
   const controller = new platform.CallController(); controller.abort();
+  assert.equal(await client.acknowledge(71, {signal:controller.signal}), 71);
   const closing = client.close({signal:controller.signal});
   assert.equal(closing, client.close());
   const childClosing = sibling.close();

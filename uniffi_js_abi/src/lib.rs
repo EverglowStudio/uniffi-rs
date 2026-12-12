@@ -630,6 +630,7 @@ pub struct ResolvedJsConfig {
 /// Validated lifecycle declarations resolved to canonical IDs; no metadata ABI changes.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct JsLifecycleConfig {
+    pub cleanup_methods: BTreeSet<OperationId>,
     pub close_methods: BTreeMap<TypeId, OperationId>,
     pub owned_methods: BTreeSet<OperationId>,
     pub cached_methods: BTreeSet<OperationId>,

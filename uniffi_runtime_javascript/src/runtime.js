@@ -2143,7 +2143,9 @@ function makeOperation(session, descriptor) {
     && descriptor.args.every((argument) => isImmediateScalar(argument.type))
     && (descriptor.returnType == null || isImmediateScalar(descriptor.returnType));
   return (...args) => {
-    const options = descriptor.async && args[businessCount] !== undefined ? args[businessCount] : EMPTY_CALL_OPTIONS;
+    const requested = descriptor.async && args[businessCount] !== undefined ? args[businessCount] : EMPTY_CALL_OPTIONS;
+    // A caller may cancel its own work, but cannot abandon resource handoff.
+    const options = descriptor.cleanup ? EMPTY_CALL_OPTIONS : requested;
     if (args.length > businessCount + (descriptor.async ? 1 : 0)) throw new UniffiError({ errorName: "UniffiArgumentCount", message: `too many arguments for ${descriptor.name}` });
     const frame = session.beginCallFrame ? session.beginCallFrame() : null;
     const finishFrame = () => session.endCallFrame?.(frame);
@@ -2156,7 +2158,7 @@ function makeOperation(session, descriptor) {
     let nativeReceiver;
     let nativeArgs;
     try {
-      if (descriptor.async) callSignal(options);
+      if (descriptor.async) callSignal(requested);
       args = args.slice(0, businessCount);
       receiver = descriptor.receiver || descriptor.valueSelf ? args.shift() : undefined;
       lowered = [];
