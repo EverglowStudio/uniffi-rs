@@ -1730,6 +1730,8 @@ fn append_named_call_options(
     args
 }
 
+type DeclarationNames<'a> = BTreeMap<&'a TypeSourceKey, String>;
+
 fn render_component_declaration(
     ast: &PublicAst,
     component: &AstComponent,
@@ -1737,6 +1739,21 @@ fn render_component_declaration(
     let mut out = String::new();
     let extension = "js";
     let byte_types = byte_containers(ast);
+    // Use type-only module references so foreign names cannot shadow local
+    // declarations or runtime imports, even when both use the same spelling.
+    let names: DeclarationNames<'_> = ast
+        .types
+        .iter()
+        .map(|ty| {
+            let owner = ty.source_key.component().namespace();
+            let name = if owner == component.namespace {
+                ty.name.clone()
+            } else {
+                format!("import(\"../{}/index.js\").{}", escape_js(owner), ty.name)
+            };
+            (&ty.source_key, name)
+        })
+        .collect();
     let options_type = call_options_type_name(ast, component.id);
     let options_import = if options_type == "CallOptions" {
         options_type.clone()
@@ -1784,7 +1801,7 @@ fn render_component_declaration(
                     "{}{}: {}",
                     argument.name,
                     optional,
-                    render_argument_type(ast, argument)
+                    render_argument_type(&names, argument)
                 )
             })
             .collect::<Vec<_>>()
@@ -1793,7 +1810,7 @@ fn render_component_declaration(
         let return_type = operation
             .return_type
             .as_ref()
-            .map(|ty| render_type_with_bytes(ast, ty, &byte_types, OWNED_BYTES))
+            .map(|ty| render_type_with_bytes(&names, ty, &byte_types, OWNED_BYTES))
             .unwrap_or_else(|| "void".to_owned());
         let return_type = if operation.async_kind == AsyncKind::Async {
             format!("Promise<{return_type}>")
@@ -1831,7 +1848,7 @@ fn render_component_declaration(
                             "{}{}: {}",
                             argument.name,
                             if argument.default.is_some() { "?" } else { "" },
-                            render_argument_type(ast, argument)
+                            render_argument_type(&names, argument)
                         )
                     })
                     .collect::<Vec<_>>();
@@ -1843,7 +1860,7 @@ fn render_component_declaration(
                 let return_type = operation
                     .return_type
                     .as_ref()
-                    .map(|ty| render_type_with_bytes(ast, ty, &byte_types, OWNED_BYTES))
+                    .map(|ty| render_type_with_bytes(&names, ty, &byte_types, OWNED_BYTES))
                     .unwrap_or_else(|| "void".to_owned());
                 let return_type = if operation.async_kind == AsyncKind::Async {
                     format!("Promise<{return_type}>")
@@ -1888,7 +1905,7 @@ fn render_component_declaration(
         .iter()
         .filter(|ty| ty.source_key.component().namespace() == component.namespace)
     {
-        render_type_declaration(ast, ty, &byte_types, &mut out)?;
+        render_type_declaration(ast, ty, &names, &byte_types, &mut out)?;
     }
     out.push_str(&format!("export {{ UniffiError }};\nexport type {{ {options_import} }} from \"../../shared/uniffi_runtime.js\";\n"));
     Ok(out)
@@ -1945,6 +1962,7 @@ fn byte_containers(ast: &PublicAst) -> BTreeSet<TypeSourceKey> {
 fn render_type_declaration(
     ast: &PublicAst,
     ty: &AstType,
+    names: &DeclarationNames<'_>,
     byte_types: &BTreeSet<TypeSourceKey>,
     out: &mut String,
 ) -> Result<(), FacadeError> {
@@ -1953,7 +1971,8 @@ fn render_type_declaration(
     } else {
         ""
     };
-    let field_type = |field: &AstField| render_type_with_bytes(ast, &field.ty, byte_types, "__Bytes");
+    let field_type =
+        |field: &AstField| render_type_with_bytes(names, &field.ty, byte_types, "__Bytes");
     match &ty.kind {
         AstTypeKind::Record { fields } => {
             out.push_str(&format!("export interface {}{bytes} {{\n", ty.name));
@@ -2021,7 +2040,7 @@ fn render_type_declaration(
                         .fields
                         .iter()
                         .map(|field| {
-                            format!("{}: {}", field.name, render_public_type(ast, &field.ty))
+                            format!("{}: {}", field.name, render_public_type(names, &field.ty))
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
@@ -2054,7 +2073,7 @@ fn render_type_declaration(
                                 format!(
                                     "readonly {}: {}",
                                     field.name,
-                                    render_public_type(ast, &field.ty)
+                                    render_public_type(names, &field.ty)
                                 )
                             })
                             .collect::<Vec<_>>()
@@ -2090,7 +2109,7 @@ fn render_type_declaration(
             let public_type = if custom_type_uses_import_alias(ty, config) {
                 custom_type_import_alias(ty)
             } else if config.public_type_name.is_empty() {
-                render_public_type(ast, builtin)
+                render_public_type(names, builtin)
             } else {
                 config.public_type_name.clone()
             };
@@ -2115,7 +2134,7 @@ fn render_type_declaration(
                         format!(
                             "{}: {}",
                             argument.name,
-                            render_type_with_bytes(ast, &argument.ty, byte_types, OWNED_BYTES)
+                            render_type_with_bytes(names, &argument.ty, byte_types, OWNED_BYTES)
                         )
                     })
                     .collect::<Vec<_>>()
@@ -2123,7 +2142,7 @@ fn render_type_declaration(
                 let return_type = operation
                     .return_type
                     .as_ref()
-                    .map(|value| render_public_type(ast, value))
+                    .map(|value| render_public_type(names, value))
                     .unwrap_or_else(|| "void".to_owned());
                 let return_type = if operation.async_kind == AsyncKind::Async {
                     format!("Promise<{return_type}>")
@@ -2158,7 +2177,7 @@ fn render_type_declaration(
                             "{}{}: {}",
                             argument.name,
                             if argument.default.is_some() { "?" } else { "" },
-                            render_argument_type(ast, argument)
+                            render_argument_type(names, argument)
                         )
                     })
                     .collect::<Vec<_>>()
@@ -2167,7 +2186,7 @@ fn render_type_declaration(
                 let return_type = operation
                     .return_type
                     .as_ref()
-                    .map(|value| render_type_with_bytes(ast, value, byte_types, OWNED_BYTES))
+                    .map(|value| render_type_with_bytes(names, value, byte_types, OWNED_BYTES))
                     .unwrap_or_else(|| "void".to_owned());
                 let return_type = if operation.async_kind == AsyncKind::Async {
                     format!("Promise<{return_type}>")
@@ -2203,7 +2222,7 @@ fn render_type_declaration(
                                 "{}{}: {}",
                                 argument.name,
                                 if argument.default.is_some() { "?" } else { "" },
-                                render_argument_type(ast, argument)
+                                render_argument_type(names, argument)
                             )
                         })
                         .collect::<Vec<_>>()
@@ -2225,8 +2244,8 @@ fn render_type_declaration(
         AstTypeKind::Callback => {
             out.push_str(&format!("export interface {} {{\n", ty.name));
             for operation in ast.operations.iter().filter(|operation| matches!(operation.source_key.owner(), OperationOwner::Callback(key) if key == &ty.source_key && operation.kind == OperationKind::CallbackMethod)) {
-                let args = operation.arguments.iter().map(|argument| format!("{}: {}", argument.name, render_type_with_bytes(ast, &argument.ty, byte_types, OWNED_BYTES))).collect::<Vec<_>>().join(", ");
-                let return_type = operation.return_type.as_ref().map(|value| render_public_type(ast, value)).unwrap_or_else(|| "void".to_owned());
+                let args = operation.arguments.iter().map(|argument| format!("{}: {}", argument.name, render_type_with_bytes(names, &argument.ty, byte_types, OWNED_BYTES))).collect::<Vec<_>>().join(", ");
+                let return_type = operation.return_type.as_ref().map(|value| render_public_type(names, value)).unwrap_or_else(|| "void".to_owned());
                 let return_type = if operation.async_kind == AsyncKind::Async { format!("Promise<{return_type}>") } else { return_type };
                 out.push_str(&format!("  {}({}): {};\n", operation.name, args, return_type));
             }
@@ -2238,25 +2257,25 @@ fn render_type_declaration(
 
 const OWNED_BYTES: &str = "Uint8Array<ArrayBuffer>";
 
-fn render_argument_type(ast: &PublicAst, argument: &AstArgument) -> String {
+fn render_argument_type(names: &DeclarationNames<'_>, argument: &AstArgument) -> String {
     if argument.ownership == Ownership::BorrowedMut {
         OWNED_BYTES.to_owned()
     } else {
-        render_public_type(ast, &argument.ty)
+        render_public_type(names, &argument.ty)
     }
 }
 
-fn render_public_type(ast: &PublicAst, ty: &ValueType) -> String {
-    render_type_with_bytes(ast, ty, &BTreeSet::new(), "Uint8Array")
+fn render_public_type(names: &DeclarationNames<'_>, ty: &ValueType) -> String {
+    render_type_with_bytes(names, ty, &BTreeSet::new(), "Uint8Array")
 }
 
 fn render_type_with_bytes(
-    ast: &PublicAst,
+    names: &DeclarationNames<'_>,
     ty: &ValueType,
     byte_types: &BTreeSet<TypeSourceKey>,
     bytes: &str,
 ) -> String {
-    let nested = |ty: &ValueType| render_type_with_bytes(ast, ty, byte_types, bytes);
+    let nested = |ty: &ValueType| render_type_with_bytes(names, ty, byte_types, bytes);
     match ty {
         ValueType::Scalar(scalar) => match scalar {
             ScalarType::Bool => "boolean".to_owned(),
@@ -2267,15 +2286,13 @@ fn render_type_with_bytes(
         },
         ValueType::Timestamp => "Date".to_owned(),
         ValueType::Duration => "number".to_owned(),
-        ValueType::Named(key) => ast
-            .types
-            .iter()
-            .find(|candidate| candidate.source_key == *key)
-            .map(|candidate| {
+        ValueType::Named(key) => names
+            .get(key)
+            .map(|name| {
                 if byte_types.contains(key) {
-                    format!("{}<{bytes}>", candidate.name)
+                    format!("{name}<{bytes}>")
                 } else {
-                    candidate.name.clone()
+                    name.clone()
                 }
             })
             .unwrap_or_else(|| "never".to_owned()),
@@ -2498,20 +2515,7 @@ mod tests {
         assert!(declaration.contains(
             "echo(options: CallOptions, _options?: __CallOptions): Promise<CallOptions<Uint8Array<ArrayBuffer>>>"
         ));
-        let root = std::env::temp_dir().join(format!(
-            "uniffi-call-options-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        for file in render_inventory(&ast).unwrap() {
-            let path = root.join(file.path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, file.bytes).unwrap();
-        }
-        fs::write(root.join("check.mts"), r#"
+        check_shared_business_types(&render_inventory(&ast).unwrap(), r#"
 import type {CallOptions, __CallOptions as InvocationOptions, Namespace} from './components/corpus/index.js';
 declare const api: Namespace;
 const business: CallOptions = { scores: new Map(), avatar: null };
@@ -2524,7 +2528,80 @@ if (bytes) new Blob([bytes]);
 const shared: Uint8Array<ArrayBuffer> = input.avatar;
 // @ts-expect-error business data cannot be passed as cancellation options
 api.echo(business, business);
-"#).unwrap();
+"#);
+    }
+
+    #[test]
+    fn cross_component_declarations_resolve_owners_and_preserve_byte_views() {
+        let component = |crate_name, udl| Component {
+            ci: ComponentInterface::from_webidl(udl, crate_name).unwrap(),
+            config: JsConfig::default(),
+        };
+        let alpha = component(
+            "alpha_crate",
+            r#"
+            namespace alpha {};
+            interface Service { constructor(); string describe(); };
+            dictionary Photo { bytes pixels; };
+            dictionary CallOptions { string label; };
+            "#,
+        );
+        let beta = component(
+            "beta_crate",
+            r#"
+            [External="alpha_crate"] typedef interface Service;
+            [External="alpha_crate"] typedef dictionary Photo;
+            [External="alpha_crate"] typedef dictionary CallOptions;
+            dictionary Album { sequence<Photo> photos; CallOptions metadata; };
+            namespace beta {
+                Service accept_service(Service service);
+                Photo echo_photo(Photo photo);
+                [Async] Album echo_album(Album album);
+            };
+            "#,
+        );
+        let package = normalize(BindingInput::new(&[alpha, beta])).unwrap();
+        let facade = build(&package.api, &package.bridge, &package.rust).unwrap();
+        check_shared_business_types(
+            facade.shared_files(),
+            r#"
+import type { Namespace as Alpha, Photo, Service } from './components/alpha/index.js';
+import type { Namespace as Beta } from './components/beta/index.js';
+
+async function consume(alpha: Alpha, beta: Beta) {
+    const service: Service = beta.acceptService(alpha.Service.new());
+    const description: string = service.describe();
+    const input: Photo = { pixels: new Uint8Array(new SharedArrayBuffer(4)) };
+    const photo: Photo<Uint8Array<ArrayBuffer>> = beta.echoPhoto(input);
+    const album = await beta.echoAlbum(
+        { photos: [input], metadata: { label: description } },
+        { signal: new AbortController().signal },
+    );
+    const label: string = album.metadata.label;
+    new Blob([photo.pixels, album.photos[0].pixels]);
+    // @ts-expect-error a photo is not the owner's service
+    beta.acceptService(input);
+    // @ts-expect-error a shared input cannot be used as an owned result
+    const owned: typeof album.photos[number] = input;
+}
+"#,
+        );
+    }
+
+    fn check_shared_business_types(files: &[PublicFile], consumer: &str) {
+        let root = std::env::temp_dir().join(format!(
+            "uniffi-js-business-types-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("package.json"), r#"{"type":"module"}"#).unwrap();
+        for file in files {
+            let path = root.join(&file.path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, &file.bytes).unwrap();
+        }
+        fs::write(root.join("check.mts"), consumer).unwrap();
         let compiler =
             std::env::var("UNIFFI_TEST_TYPESCRIPT_COMPILER").unwrap_or_else(|_| "tsc".into());
         let output = Command::new(compiler)
@@ -3065,16 +3142,7 @@ api.echo(business, business);
 
     #[test]
     fn scalar_shapes_are_canonical() {
-        let empty = PublicAst {
-            lifecycle: Default::default(),
-            close_policy: ClosePolicy::default(),
-            target_universe: vec![],
-            components: vec![],
-            types: vec![],
-            operations: vec![],
-            streams: vec![],
-            callbacks: vec![],
-        };
+        let empty = DeclarationNames::new();
         assert_eq!(
             render_public_type(&empty, &ValueType::Scalar(ScalarType::I64)),
             "bigint"
