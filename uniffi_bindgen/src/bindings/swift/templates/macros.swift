@@ -267,7 +267,7 @@ v{{- field_num -}}
 
 {% macro arg_list_protocol(func) %}
     {%- for arg in func.arguments() -%}
-        {% if config.omit_argument_labels() %}_ {% endif %}{{ arg.name()|var_name }}: {{ arg|arg_type_name(loop.index0) -}}
+        {% if config.omit_argument_labels() %}_ {% endif %}{{ arg.name()|var_name }}: {% if arg|is_borrowed_bytes_mut %}inout {% endif %}{{ arg|arg_type_name(loop.index0) -}}
         {%- if !loop.last %}, {% endif -%}
     {%- endfor %}
 {%- endmacro %}
