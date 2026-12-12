@@ -186,6 +186,29 @@ await sessionA.close();
 "ok";
 // S01: mock the Rust terminal decision and cleanup gate independently.
 import assert from "node:assert/strict";
+{
+  const session = makeSession({
+    invokeSync(id, [view]) { view.fill(7); return view.length; },
+    close() {},
+  });
+  const fill = (view) => invokeOperation(session, {
+    id: 2, name: "fill", args: [{name: "dest", type: scalar("Bytes"), mutableBytes: true}],
+    returnType: scalar("U32"),
+  }, [view]);
+  const bytes = new Uint8Array(4);
+  assert.equal(fill(bytes.subarray(1, 3)), 2);
+  assert.deepEqual([...bytes], [0, 7, 7, 0]);
+  assert.equal(fill(bytes.subarray(2, 2)), 0);
+  const shared = new Uint8Array(new SharedArrayBuffer(2));
+  const detached = new Uint8Array(2);
+  structuredClone(detached.buffer, {transfer: [detached.buffer]});
+  for (const invalid of [shared, detached, new Uint8ClampedArray(1), Object.create(Uint8Array.prototype)]) {
+    assert.throws(() => fill(invalid), {errorName: "UniffiBytesType"});
+  }
+  Object.defineProperty(shared, "buffer", {value: bytes.buffer});
+  assert.throws(() => fill(shared), {errorName: "UniffiBytesType"});
+  await session.close();
+}
 const deferred = () => {
   let resolve, reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });

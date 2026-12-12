@@ -61,6 +61,20 @@ pub struct GeneratedPackage {
 impl GeneratedPackage {
     /// Prepare all package bytes without mutating the destination tree.
     pub fn prepare(normalized: &NormalizedPackage, options: &GenerateJsOptions) -> Result<Self> {
+        if let Some(flavor) = options.flavors.iter().find(|target| {
+            matches!(target, FlavorTarget::Electron | FlavorTarget::Harmony)
+        }) {
+            if let Some(operation) = normalized.api.operations.iter().find(|operation| {
+                operation.arguments.iter().any(|argument| {
+                    argument.ownership == uniffi_js_abi::Ownership::BorrowedMut
+                })
+            }) {
+                bail!(
+                    "{} requires mutable byte write-back, which is unsupported for {flavor:?}",
+                    operation.debug_name
+                );
+            }
+        }
         let host_options = &options.host_crates;
         let facade = uniffi_js_facade::build(&normalized.api, &normalized.bridge, &normalized.rust)
             .map_err(|error| anyhow!("JavaScript facade construction failed: {error}"))?;

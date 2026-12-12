@@ -180,6 +180,7 @@ pub(super) fn rust_call_argument(expression: TokenStream, ownership: Ownership) 
     match ownership {
         Ownership::Owned => expression,
         Ownership::Borrowed => quote!(&#expression),
+        Ownership::BorrowedMut => quote!(&mut #expression),
     }
 }
 
@@ -606,7 +607,7 @@ fn family_path(path: &ValuePath) -> FamilyPathType {
 fn family_receiver_ownership(ownership: Ownership) -> FamilyResourceOwnership {
     match ownership {
         Ownership::Owned => FamilyResourceOwnership::ByArc,
-        Ownership::Borrowed => FamilyResourceOwnership::Borrowed,
+        Ownership::Borrowed | Ownership::BorrowedMut => FamilyResourceOwnership::Borrowed,
     }
 }
 
@@ -924,7 +925,9 @@ fn operation_result_resources(
                 binding: FamilyResource {
                     kind: resource.kind,
                     ownership: match resource.ownership {
-                        Ownership::Borrowed => FamilyResourceOwnership::Borrowed,
+                        Ownership::Borrowed | Ownership::BorrowedMut => {
+                            FamilyResourceOwnership::Borrowed
+                        }
                         Ownership::Owned => FamilyResourceOwnership::Owned,
                     },
                 },
@@ -5376,7 +5379,7 @@ fn napi_argument(
             lower: path_for_helper(operation.operation_id.index(), &index.to_string(), "lower"),
             ownership: match binding.ownership {
                 Ownership::Owned => napi_uniffi_engine::napi_family_core::ResourceOwnership::Owned,
-                Ownership::Borrowed => {
+                Ownership::Borrowed | Ownership::BorrowedMut => {
                     napi_uniffi_engine::napi_family_core::ResourceOwnership::Borrowed
                 }
             },
@@ -5386,7 +5389,7 @@ fn napi_argument(
             lower: path_for_helper(operation.operation_id.index(), &index.to_string(), "lower"),
             ownership: match binding.ownership {
                 Ownership::Owned => napi_uniffi_engine::napi_family_core::ResourceOwnership::Owned,
-                Ownership::Borrowed => {
+                Ownership::Borrowed | Ownership::BorrowedMut => {
                     napi_uniffi_engine::napi_family_core::ResourceOwnership::Borrowed
                 }
             },
@@ -5874,7 +5877,7 @@ fn ohos_argument(
     };
     let ownership = match binding.ownership {
         Ownership::Owned => napi_ohos_uniffi_engine::napi_family_core::ResourceOwnership::Owned,
-        Ownership::Borrowed => {
+        Ownership::Borrowed | Ownership::BorrowedMut => {
             napi_ohos_uniffi_engine::napi_family_core::ResourceOwnership::Borrowed
         }
     };
@@ -6390,7 +6393,9 @@ fn wasm_conversion(
 fn wasm_ownership(ownership: Ownership) -> wasm_bindgen_uniffi_engine::WasmOwnership {
     match ownership {
         Ownership::Owned => wasm_bindgen_uniffi_engine::WasmOwnership::Owned,
-        Ownership::Borrowed => wasm_bindgen_uniffi_engine::WasmOwnership::Borrowed,
+        Ownership::Borrowed | Ownership::BorrowedMut => {
+            wasm_bindgen_uniffi_engine::WasmOwnership::Borrowed
+        }
     }
 }
 

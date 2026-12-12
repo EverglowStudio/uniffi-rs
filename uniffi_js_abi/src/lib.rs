@@ -464,6 +464,8 @@ impl Error for PresenceError {}
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Ownership {
     Borrowed,
+    /// A synchronous, writable byte slice passed from JS to Rust.
+    BorrowedMut,
     Owned,
 }
 
@@ -693,6 +695,7 @@ pub struct JsType {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JsArgument {
     pub public_name: String,
+    pub ownership: Ownership,
     pub ty: ValueType,
     pub default: Option<DefaultValue>,
 }

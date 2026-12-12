@@ -13,7 +13,7 @@ use std::fmt;
 
 use uniffi_js_abi::{
     AsyncKind, ComponentId, DefaultValue, JsApiIr, JsArgument, JsCustomTypeConfig, JsOperation,
-    JsType, JsTypeKind, OperationId, OperationKind, OperationOwner, PublicTarget, ScalarType,
+    JsType, JsTypeKind, OperationId, OperationKind, OperationOwner, Ownership, PublicTarget, ScalarType,
     TypeId, TypeSourceKey, ValueType,
 };
 use uniffi_js_engine_schema::{
@@ -149,6 +149,7 @@ pub struct AstOperation {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AstArgument {
+    pub ownership: Ownership,
     pub name: String,
     pub ty: ValueType,
     pub default: Option<DefaultValue>,
@@ -625,6 +626,7 @@ fn ast_variant(variant: &uniffi_js_abi::JsVariant) -> Result<AstVariant, FacadeE
 fn ast_argument(argument: &JsArgument) -> Result<AstArgument, FacadeError> {
     ensure_identifier(&argument.public_name, "argument name")?;
     Ok(AstArgument {
+        ownership: argument.ownership,
         name: argument.public_name.clone(),
         ty: argument.ty.clone(),
         default: argument.default.clone(),
@@ -1226,11 +1228,12 @@ fn render_descriptors(
                 out.push(',');
             }
             out.push_str(&format!(
-                "{{name:\"{}\",type:{},default:{},rustDefault:{}}}",
+                "{{name:\"{}\",type:{},default:{},rustDefault:{}{}}}",
                 escape_js(&argument.name),
                 render_value_descriptor(ast, &argument.ty),
                 render_argument_default(argument.default.as_ref(), &argument.ty).0,
-                render_argument_default(argument.default.as_ref(), &argument.ty).1
+                render_argument_default(argument.default.as_ref(), &argument.ty).1,
+                if argument.ownership == Ownership::BorrowedMut { ",mutableBytes:true" } else { "" }
             ));
         }
         out.push_str("],returnType:");
@@ -1779,7 +1782,7 @@ fn render_component_declaration(
                     "{}{}: {}",
                     argument.name,
                     optional,
-                    render_public_type(ast, &argument.ty)
+                    render_argument_type(ast, argument)
                 )
             })
             .collect::<Vec<_>>()
@@ -1826,7 +1829,7 @@ fn render_component_declaration(
                             "{}{}: {}",
                             argument.name,
                             if argument.default.is_some() { "?" } else { "" },
-                            render_public_type(ast, &argument.ty)
+                            render_argument_type(ast, argument)
                         )
                     })
                     .collect::<Vec<_>>();
@@ -2064,7 +2067,7 @@ fn render_type_declaration(
                         format!(
                             "{}: {}",
                             argument.name,
-                            render_public_type(ast, &argument.ty)
+                            render_argument_type(ast, argument)
                         )
                     })
                     .collect::<Vec<_>>()
@@ -2107,7 +2110,7 @@ fn render_type_declaration(
                             "{}{}: {}",
                             argument.name,
                             if argument.default.is_some() { "?" } else { "" },
-                            render_public_type(ast, &argument.ty)
+                            render_argument_type(ast, argument)
                         )
                     })
                     .collect::<Vec<_>>()
@@ -2152,7 +2155,7 @@ fn render_type_declaration(
                                 "{}{}: {}",
                                 argument.name,
                                 if argument.default.is_some() { "?" } else { "" },
-                                render_public_type(ast, &argument.ty)
+                                render_argument_type(ast, argument)
                             )
                         })
                         .collect::<Vec<_>>()
@@ -2174,7 +2177,7 @@ fn render_type_declaration(
         AstTypeKind::Callback => {
             out.push_str(&format!("export interface {} {{\n", ty.name));
             for operation in ast.operations.iter().filter(|operation| matches!(operation.source_key.owner(), OperationOwner::Callback(key) if key == &ty.source_key && operation.kind == OperationKind::CallbackMethod)) {
-                let args = operation.arguments.iter().map(|argument| format!("{}: {}", argument.name, render_public_type(ast, &argument.ty))).collect::<Vec<_>>().join(", ");
+                let args = operation.arguments.iter().map(|argument| format!("{}: {}", argument.name, render_argument_type(ast, argument))).collect::<Vec<_>>().join(", ");
                 let return_type = operation.return_type.as_ref().map(|value| render_public_type(ast, value)).unwrap_or_else(|| "void".to_owned());
                 let return_type = if operation.async_kind == AsyncKind::Async { format!("Promise<{return_type}>") } else { return_type };
                 out.push_str(&format!("  {}({}): {};\n", operation.name, args, return_type));
@@ -2183,6 +2186,14 @@ fn render_type_declaration(
         }
     }
     Ok(())
+}
+
+fn render_argument_type(ast: &PublicAst, argument: &AstArgument) -> String {
+    if argument.ownership == Ownership::BorrowedMut {
+        "Uint8Array<ArrayBuffer>".to_owned()
+    } else {
+        render_public_type(ast, &argument.ty)
+    }
 }
 
 fn render_public_type(ast: &PublicAst, ty: &ValueType) -> String {
@@ -2411,6 +2422,7 @@ mod tests {
             .unwrap();
         operation.async_kind = AsyncKind::Async;
         operation.arguments = vec![AstArgument {
+            ownership: Ownership::Owned,
             name: "options".into(),
             ty: ValueType::Named(profile_key),
             default: None,
@@ -2480,6 +2492,7 @@ api.echo(business, business);
                 .unwrap();
             operation.async_kind = AsyncKind::Async;
             operation.arguments = vec![AstArgument {
+                ownership: Ownership::Owned,
                 name: "value".into(),
                 ty: ValueType::Scalar(ScalarType::String),
                 default: Some(DefaultValue::Unspecified),
@@ -2746,6 +2759,7 @@ api.echo(business, business);
             "echo",
             "echo",
             vec![AstArgument {
+                ownership: Ownership::Owned,
                 name: "profile".into(),
                 ty: ValueType::Named(profile.clone()),
                 default: None,
@@ -2795,6 +2809,7 @@ api.echo(business, business);
                 method,
                 method,
                 vec![AstArgument {
+                    ownership: Ownership::Owned,
                     name: "event".into(),
                     ty: ValueType::Named(event.clone()),
                     default: None,
@@ -2904,6 +2919,7 @@ api.echo(business, business);
             "accept_service",
             "acceptService",
             vec![AstArgument {
+                ownership: Ownership::Owned,
                 name: "service".into(),
                 ty: ValueType::Named(service.clone()),
                 default: None,
@@ -3107,6 +3123,7 @@ api.echo(business, business);
                 debug_name: "echo".into(),
                 kind: OperationKind::Function,
                 arguments: vec![JsArgument {
+                    ownership: Ownership::Borrowed,
                     public_name: "value".into(),
                     ty: ValueType::Scalar(ScalarType::String),
                     default: None,
@@ -3368,6 +3385,7 @@ import { BackendSession } from './Index';
             debug_name: "roundtripCustom".into(),
             kind: OperationKind::Function,
             arguments: vec![AstArgument {
+                ownership: Ownership::Owned,
                 name: "value".into(),
                 ty: ValueType::Named(custom.clone()),
                 default: None,
@@ -3468,11 +3486,13 @@ import { BackendSession } from './Index';
             if operation.id.index() == 15 {
                 operation.arguments = vec![
                     AstArgument {
+                        ownership: Ownership::Owned,
                         name: "observer".into(),
                         ty: ValueType::Named(key(&component, "Observer")),
                         default: None,
                     },
                     AstArgument {
+                        ownership: Ownership::Owned,
                         name: "source".into(),
                         ty: ValueType::InputStream {
                             item: Box::new(ValueType::Scalar(ScalarType::String)),
@@ -3599,6 +3619,7 @@ import { ArkRecord as LeakedWireRecord } from './Index';
             debug_name: "roundtripColor".into(),
             kind: OperationKind::Function,
             arguments: vec![AstArgument {
+                ownership: Ownership::Owned,
                 name: "value".into(),
                 ty: ValueType::Named(color.clone()),
                 default: None,
@@ -3854,6 +3875,7 @@ import { ArkRecord as LeakedWireRecord } from './Index';
                         .arguments
                         .iter()
                         .map(|argument| uniffi_js_abi::JsArgument {
+                            ownership: argument.ownership,
                             public_name: argument.public_name.clone(),
                             ty: argument.ty.clone(),
                             default: argument.default.clone(),
@@ -4886,6 +4908,7 @@ await session.close();
                 .unwrap();
             operation.async_kind = AsyncKind::Async;
             operation.arguments = vec![AstArgument {
+                ownership: Ownership::Owned,
                 name: if id == 13 { "options" } else { "value" }.into(),
                 ty: ValueType::Scalar(ScalarType::String),
                 default: Some(if id == 2 {
@@ -5015,6 +5038,7 @@ await session.close();
                 .unwrap();
             operation.async_kind = AsyncKind::Async;
             operation.arguments = vec![AstArgument {
+                ownership: Ownership::Owned,
                 name: if id == 13 { "options" } else { "value" }.into(),
                 ty: ValueType::Scalar(ScalarType::String),
                 default: Some(if id == 2 {
@@ -5477,6 +5501,7 @@ const watchdog = setTimeout(() => { throw Error("ArkTS protocol test did not com
             debug_name: "echoErrorState".into(),
             kind: OperationKind::Function,
             arguments: vec![AstArgument {
+                ownership: Ownership::Owned,
                 name: "value".into(),
                 ty: ValueType::Named(error_state.clone()),
                 default: None,

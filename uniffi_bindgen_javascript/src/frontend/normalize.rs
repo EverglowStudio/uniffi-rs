@@ -287,6 +287,7 @@ pub fn normalize(input: BindingInput<'_>) -> Result<NormalizedPackage, FrontendE
                     .iter()
                     .map(|argument| JsArgument {
                         public_name: argument.public_name.clone(),
+                        ownership: argument.ownership,
                         ty: argument.ty.clone(),
                         default: argument.default.clone(),
                     })
@@ -801,7 +802,6 @@ struct OperationExtra {
     argument_rust_names: Vec<String>,
     argument_types: Vec<Type>,
     return_type: Option<Type>,
-    argument_ownership: Vec<Ownership>,
     receiver_ownership: Option<Ownership>,
 }
 
@@ -1093,23 +1093,20 @@ fn operation_definition(
         .iter()
         .map(|argument| argument.name().to_owned())
         .collect::<Vec<_>>();
-    let argument_ownership = callable_arguments
-        .iter()
-        .map(|argument| {
-            if argument.is_borrowed() {
-                Ownership::Borrowed
-            } else {
-                Ownership::Owned
-            }
-        })
-        .collect::<Vec<_>>();
     let arguments = callable_arguments
         .into_iter()
         .map(|argument| {
             let definition = ArgumentDefinition::new(
                 argument.name().to_lower_camel_case(),
                 convert_type(&argument.as_type(), crate_owners)?,
-                if argument.is_borrowed() {
+                if argument.is_borrowed_bytes_mut() {
+                    if callable.rust_async() {
+                        return Err(FrontendError::InvalidMetadata(format!(
+                            "async Rust callable {source_key} cannot take a [ByMutRef] argument"
+                        )));
+                    }
+                    Ownership::BorrowedMut
+                } else if argument.is_borrowed() {
                     Ownership::Borrowed
                 } else {
                     Ownership::Owned
@@ -1175,7 +1172,6 @@ fn operation_definition(
             argument_rust_names,
             argument_types,
             return_type: callable.return_type().cloned(),
-            argument_ownership,
             receiver_ownership,
         },
     ))
@@ -1629,7 +1625,6 @@ fn build_rust_bridge_plan(
         })?;
         if extra.argument_rust_names.len() != operation.arguments.len()
             || extra.argument_types.len() != operation.arguments.len()
-            || extra.argument_ownership.len() != operation.arguments.len()
         {
             return Err(FrontendError::Contract(format!(
                 "Rust argument metadata length mismatch for {}",
@@ -1653,7 +1648,7 @@ fn build_rust_bridge_plan(
                     rust_name: extra.argument_rust_names[index].clone(),
                     rust_type,
                     carrier,
-                    ownership: extra.argument_ownership[index],
+                    ownership: argument.ownership,
                     conversion,
                 })
             })
@@ -4275,7 +4270,19 @@ mod tests {
             "void classify(bytes owned, [ByRef] bytes shared, [ByMutRef] bytes mutable_data);",
         );
         let package = normalize(BindingInput::new(&[component])).unwrap();
-        let expected = [Ownership::Owned, Ownership::Borrowed, Ownership::Borrowed];
+        let expected = [
+            Ownership::Owned,
+            Ownership::Borrowed,
+            Ownership::BorrowedMut,
+        ];
+        assert_eq!(
+            package.api.operations[0]
+                .arguments
+                .iter()
+                .map(|argument| argument.ownership)
+                .collect::<Vec<_>>(),
+            expected,
+        );
         let operation = package
             .bridge
             .operations()

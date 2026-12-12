@@ -798,6 +798,23 @@ impl BridgePlan {
                 AsyncKind::Async => Capability::AsyncCall,
             });
             for argument in &operation.definition.signature.arguments {
+                if argument.ownership == Ownership::BorrowedMut
+                    && (argument.ty != ValueType::Scalar(ScalarType::Bytes)
+                        || argument.default.is_some()
+                        || operation.definition.signature.async_kind != AsyncKind::Sync
+                        || !matches!(
+                            operation.definition.source_key.kind(),
+                            OperationKind::Function
+                                | OperationKind::Method
+                                | OperationKind::Constructor
+                        )
+                        || streams_by_operation.contains_key(&operation.id))
+                {
+                    errors.push(ValidationError::InvalidMutableBorrow {
+                        operation: operation.definition.source_key.clone(),
+                        argument: argument.public_name.clone(),
+                    });
+                }
                 infer_value_capabilities(
                     &argument.ty,
                     &types_by_key,
@@ -2047,6 +2064,10 @@ fn infer_value_capabilities(
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ValidationError {
     NoBuildTargets,
+    InvalidMutableBorrow {
+        operation: OperationSourceKey,
+        argument: String,
+    },
     DuplicateEngineTarget {
         engine: EngineKind,
     },
@@ -2169,6 +2190,10 @@ impl fmt::Display for ValidationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoBuildTargets => formatter.write_str("bridge plan has no build targets"),
+            Self::InvalidMutableBorrow { operation, argument } => write!(
+                formatter,
+                "[ByMutRef] argument {argument:?} of {operation} must be required bytes on a synchronous, non-streaming Rust operation"
+            ),
             Self::DuplicateEngineTarget { engine } => {
                 write!(formatter, "duplicate engine target {engine:?}")
             }
@@ -3010,6 +3035,37 @@ mod tests {
             })
             .collect(),
             close_policy: ClosePolicy::default(),
+        }
+    }
+
+    #[test]
+    fn mutable_borrows_require_synchronous_rust_byte_arguments() {
+        for (name, kind, ty) in [
+            ("events", AsyncKind::Async, ScalarType::Bytes),
+            ("onReady", AsyncKind::Sync, ScalarType::Bytes),
+            ("events", AsyncKind::Sync, ScalarType::String),
+        ] {
+            let mut input = corpus_input();
+            let operation = &mut input
+                .operations
+                .iter_mut()
+                .find(|planned| planned.operation.definition.public_name == name)
+                .unwrap()
+                .operation;
+            input
+                .streams
+                .retain(|site| site.operation_id != operation.id);
+            let signature = &mut operation.definition.signature;
+            signature.return_type = None;
+            signature.async_kind = kind;
+            signature.arguments.push(
+                ArgumentDefinition::new("view", ValueType::Scalar(ty), Ownership::BorrowedMut)
+                    .unwrap(),
+            );
+            let report = BridgePlan::build(input).unwrap_err();
+            assert!(report.contains(|error| matches!(
+                error, ValidationError::InvalidMutableBorrow { argument, .. } if argument == "view"
+            )), "{report}");
         }
     }
 

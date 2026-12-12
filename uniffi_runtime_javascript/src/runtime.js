@@ -1627,6 +1627,26 @@ const BIGINT_BOUNDS = Object.freeze({
   U64: [0n, (1n << 64n) - 1n],
 });
 
+// Use the intrinsic accessors. A typed-array subclass can shadow .buffer,
+// and a SharedArrayBuffer must never be passed off as an exclusive view.
+const typedArray = Object.getPrototypeOf(Uint8Array.prototype);
+const typedArrayTag = Object.getOwnPropertyDescriptor(typedArray, Symbol.toStringTag).get;
+const typedArrayBuffer = Object.getOwnPropertyDescriptor(typedArray, "buffer").get;
+const arrayBufferSize = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
+
+function checkMutableBytes(value) {
+  try {
+    if (typedArrayTag.call(value) === "Uint8Array") {
+      arrayBufferSize.call(typedArrayBuffer.call(value));
+      typedArray.values.call(value); // Reject detached or out-of-bounds views.
+      return;
+    }
+  } catch (_) {
+    // Normalize intrinsic brand failures at the API boundary.
+  }
+  throw new UniffiError({ errorName: "UniffiBytesType", message: "mutable bytes require a live Uint8Array backed by ArrayBuffer" });
+}
+
 function lowerPrimitive(value, name) {
   if (value === undefined) throw new UniffiError({ errorName: "UniffiUndefined", message: "undefined is not a UniFFI value; use null for optional" });
   if (name === "I64" || name === "U64") {
@@ -2146,6 +2166,7 @@ function makeOperation(session, descriptor) {
           }
           throw new UniffiError({ errorName: "UniffiArgumentCount", message: `missing argument ${argument.name} for ${descriptor.name}` });
         }
+        if (argument.mutableBytes) checkMutableBytes(args[index]);
         lowered.push(lowerValue(args[index], argument.type, descriptor.context || descriptor, session, descriptor, `argument[${index}]`));
       }
       nativeReceiver = descriptor.receiver
