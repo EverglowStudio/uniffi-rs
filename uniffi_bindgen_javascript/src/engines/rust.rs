@@ -373,6 +373,22 @@ fn operation_host_lower_ident(operation: u32, argument: usize) -> Ident {
     rust_ident(&format!("__uniffi_lower_host_{operation}_{argument}"))
 }
 
+// A named conversion (including a boxed record) does not describe its
+// fields. Use the canonical argument path shared by the plan and renderer.
+fn nested_input_helper(operation: &RustOperationPlan, index: usize) -> Option<Ident> {
+    operation
+        .stream_resources
+        .iter()
+        .any(|resource| {
+            resource.direction == uniffi_js_engine_schema::StreamDirection::Input
+                && matches!(
+                    resource.path.segments(),
+                    [ValuePathSegment::Argument(argument), _, ..] if *argument == index as u32
+                )
+        })
+        .then(|| operation_host_lower_ident(operation.operation_id.index(), index))
+}
+
 fn output_stream_registry_ident(parent: u32, use_site: u32) -> Ident {
     rust_ident(&format!(
         "__UNIFFI_OUTPUT_STREAM_REGISTRY_{parent}_{use_site}"
@@ -952,6 +968,22 @@ fn operation_result_resource_paths(
     let Some(result) = operation.return_value.as_ref() else {
         return Ok(Vec::new());
     };
+    binding_resource_paths(
+        package,
+        root,
+        &result.rust_type,
+        &result.conversion,
+        ownership,
+    )
+}
+
+fn binding_resource_paths(
+    package: &NormalizedPackage,
+    root: Vec<ResourcePathSegment>,
+    ty: &RustType,
+    conversion: &ConversionRecipe,
+    ownership: Ownership,
+) -> Result<Vec<ExpandedResourceUseSite>> {
     let mut resources = Vec::new();
     let mut visiting = std::collections::BTreeSet::new();
     fn walk(
@@ -1220,8 +1252,8 @@ fn operation_result_resource_paths(
     walk(
         package,
         root,
-        &result.rust_type,
-        &result.conversion,
+        ty,
+        conversion,
         ownership,
         &mut resources,
         &mut visiting,
@@ -1676,6 +1708,10 @@ fn render_named_type_helpers_for(
 ) -> Result<String> {
     let mut source = TokenStream::new();
     let error_descriptor = flavor.error_descriptor();
+    let has_nested_inputs = package.bridge.streams().iter().any(|stream| {
+        stream.contract.direction == uniffi_js_engine_schema::StreamDirection::Input
+            && stream.path.segments().len() > 1
+    });
     for named in package.rust.named_types() {
         let type_id = named.id.index();
         let bridge_ident = rust_ident(&format!("__UniffiNapiType{type_id}"));
@@ -1698,39 +1734,54 @@ fn render_named_type_helpers_for(
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let lower_fields = fields
-                    .iter()
-                    .map(|field| {
-                        let rust_name = rust_ident(&field.rust_name);
-                        let bridge_name = rust_ident(&field.rust_name);
-                        let expression =
-                            lower_expr(&field.binding, quote!(value.#bridge_name), flavor)?;
-                        Ok::<_, anyhow::Error>(quote!(#rust_name: #expression))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
                 let lift_fields = fields
                     .iter()
                     .map(|field| {
                         let rust_name = rust_ident(&field.rust_name);
-                        let bridge_name = rust_ident(&field.rust_name);
                         let expression =
                             lift_expr(&field.binding, quote!(value.#rust_name), flavor)?;
-                        Ok::<_, anyhow::Error>(quote!(#bridge_name: #expression))
+                        Ok::<_, anyhow::Error>(quote!(#rust_name: #expression))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let lower_name = rust_ident(&format!("__uniffi_lower_type_{type_id}"));
                 let lift_name = rust_ident(&format!("__uniffi_lift_type_{type_id}"));
                 source.extend(quote! {
                     #[napi(object, use_nullable = true)]
                     #[derive(Clone, Debug)]
                     pub struct #bridge_ident { #(#bridge_fields,)* }
 
-                    fn #lower_name(value: #bridge_ident) -> ::std::result::Result<#core_path, #error_descriptor> {
-                        Ok(#core_path { #(#lower_fields,)* })
-                    }
-
                     fn #lift_name(value: #core_path) -> ::std::result::Result<#bridge_ident, #error_descriptor> {
                         Ok(#bridge_ident { #(#lift_fields,)* })
+                    }
+                });
+                // Only the operation-specific helper can turn a raw handle
+                // into an input stream. A standalone record converter would
+                // be ill-typed even if no call site referenced it.
+                if has_nested_inputs
+                    && binding_resource_paths(
+                        package,
+                        Vec::new(),
+                        &RustType::Path(named.rust_path.clone()),
+                        &ConversionRecipe::Record(named.id),
+                        Ownership::Owned,
+                    )?
+                    .iter()
+                    .any(|site| site.kind == FamilyResourceKind::InputStream)
+                {
+                    continue;
+                }
+                let lower_fields = fields
+                    .iter()
+                    .map(|field| {
+                        let rust_name = rust_ident(&field.rust_name);
+                        let expression =
+                            lower_expr(&field.binding, quote!(value.#rust_name), flavor)?;
+                        Ok::<_, anyhow::Error>(quote!(#rust_name: #expression))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let lower_name = rust_ident(&format!("__uniffi_lower_type_{type_id}"));
+                source.extend(quote! {
+                    fn #lower_name(value: #bridge_ident) -> ::std::result::Result<#core_path, #error_descriptor> {
+                        Ok(#core_path { #(#lower_fields,)* })
                     }
                 });
             }
@@ -4227,13 +4278,14 @@ fn render_operation_helpers_for(
             if binding.ownership == Ownership::BorrowedMut {
                 continue;
             }
+            let nested_input = nested_input_helper(operation, index).is_some();
             if rust_default_argument(package, operation, index) {
                 let value_binding = RustValueBinding {
                     rust_type: binding.rust_type.clone(),
                     carrier: binding.carrier,
                     conversion: binding.conversion.clone(),
                 };
-                if conversion_requires_host(&binding.conversion) {
+                if nested_input || conversion_requires_host(&binding.conversion) {
                     bail!("Rust Default for a host resource requires an explicit source default: {} argument {}", operation.source_key, index);
                 }
                 let core = core_type_for_binding(package, &value_binding)?;
@@ -4255,6 +4307,9 @@ fn render_operation_helpers_for(
                 });
             }
 
+            if nested_input {
+                continue;
+            }
             if matches!(binding.rust_type, RustType::Boxed(_))
                 && !conversion_requires_host(&binding.conversion)
             {
@@ -4832,11 +4887,10 @@ fn lower_host_expr(
             let field_values = fields
                 .iter()
                 .map(|field| {
-                    let public = rust_ident(&field.public_name);
                     let rust_name = rust_ident(&field.rust_name);
                     let mut field_path = path.to_vec();
                     field_path.push(ValuePathSegment::Field(field.public_name.clone()));
-                    let value = child(&field.binding, quote!(#expression.#public), &field_path)?;
+                    let value = child(&field.binding, quote!(#expression.#rust_name), &field_path)?;
                     Ok::<_, anyhow::Error>(quote!(#rust_name: #value))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -5021,18 +5075,9 @@ fn render_nested_input_lower_helpers_for(
     let engine_crate = engine_crate_path(flavor);
     for operation in &package.rust.engines[&engine].operations {
         for (index, argument) in operation.arguments.iter().enumerate() {
-            let has_nested_input = operation.stream_resources.iter().any(|resource| {
-                resource.direction == uniffi_js_engine_schema::StreamDirection::Input
-                    && resource.path.segments().len() > 1
-                    && matches!(
-                        resource.path.segments().first(),
-                        Some(ValuePathSegment::Argument(argument_index))
-                            if *argument_index == index as u32
-                    )
-            });
-            if !has_nested_input {
+            let Some(helper) = nested_input_helper(operation, index) else {
                 continue;
-            }
+            };
             let binding = RustValueBinding {
                 rust_type: argument.rust_type.clone(),
                 carrier: argument.carrier,
@@ -5043,7 +5088,6 @@ fn render_nested_input_lower_helpers_for(
             let path = vec![ValuePathSegment::Argument(index as u32)];
             let expression =
                 lower_host_expr(package, flavor, operation, &binding, quote!(value), &path)?;
-            let helper = operation_host_lower_ident(operation.operation_id.index(), index);
             source.extend(quote! {
                 fn #helper(
                     __uniffi_host: & #napi::bindgen_prelude::Object<'static>,
@@ -5423,6 +5467,15 @@ fn napi_argument(
             },
         });
     }
+    if let Some(helper) = nested_input_helper(operation, index).filter(|_| !receiver) {
+        return Ok(napi_uniffi_engine::RustArgumentPlan {
+            name,
+            binding: napi_uniffi_engine::ArgumentBinding::LowerWithHost {
+                carrier_type: syn,
+                lower: syn::parse_quote!(crate::#helper),
+            },
+        });
+    }
     if matches!(binding.rust_type, RustType::Boxed(_))
         && !conversion_requires_host(&binding.conversion)
     {
@@ -5441,15 +5494,6 @@ fn napi_argument(
         | ConversionRecipe::Custom(id, _) => Some(path_for_type_helper(id.index(), "lower")),
         _ => None,
     };
-    let nested_input_resource = operation.stream_resources.iter().any(|resource| {
-        resource.direction == uniffi_js_engine_schema::StreamDirection::Input
-            && resource.path.segments().len() > 1
-            && matches!(
-                resource.path.segments().first(),
-                Some(ValuePathSegment::Argument(argument_index))
-                    if *argument_index == index as u32
-            )
-    });
     let generated = match binding.carrier {
         RustCarrier::BigInt if matches!(binding.conversion, ConversionRecipe::BigInt) => {
             if matches!(
@@ -5500,16 +5544,6 @@ fn napi_argument(
             napi_uniffi_engine::ArgumentBinding::LowerWith {
                 carrier_type: syn,
                 lower: path_for_helper(operation.operation_id.index(), &index.to_string(), "lower"),
-            }
-        }
-        RustCarrier::LocalAdapter if nested_input_resource => {
-            napi_uniffi_engine::ArgumentBinding::LowerWithHost {
-                carrier_type: syn,
-                lower: syn::parse_str::<Path>(&format!(
-                    "crate::__uniffi_lower_host_{}_{}",
-                    operation.operation_id.index(),
-                    index,
-                ))?,
             }
         }
         RustCarrier::LocalAdapter if type_helper.is_some() => {
@@ -5956,6 +5990,15 @@ fn ohos_argument(
                     &index.to_string(),
                     "default",
                 ),
+            },
+        });
+    }
+    if let Some(helper) = nested_input_helper(operation, index).filter(|_| !receiver) {
+        return Ok(napi_ohos_uniffi_engine::OhosArgumentPlan {
+            name,
+            binding: napi_ohos_uniffi_engine::OhosArgumentBinding::LowerWithHost {
+                carrier_type: syn,
+                lower: syn::parse_quote!(crate::#helper),
             },
         });
     }
@@ -8709,6 +8752,152 @@ namespace callback_errors {
             assert!(harmony_source.contains("value . handle , false"));
             assert!(!harmony_source.contains("value . handle , true"));
         }
+    }
+
+    #[test]
+    fn boxed_record_input_stream_uses_the_owning_argument_host() {
+        use uniffi_meta::*;
+
+        // Library scaffolding requires Lower on every record field, while
+        // UniFfiInputStream is lift-only. The Rust source parser also rejects
+        // streams in records. Exercise the JS hosts from one metadata graph.
+        let module = "boxed_input";
+        let mut group = MetadataGroup {
+            namespace: NamespaceMetadata {
+                crate_name: module.into(),
+                name: module.into(),
+            },
+            namespace_docstring: None,
+            items: Default::default(),
+        };
+        group.add_item(
+            RecordMetadata {
+                module_path: module.into(),
+                name: "Request".into(),
+                orig_name: None,
+                rust_path: None,
+                remote: false,
+                fields: vec![FieldMetadata {
+                    name: "input_events".into(),
+                    orig_name: None,
+                    ty: Type::InputStream {
+                        item_type: Box::new(Type::UInt32),
+                        error_type: None,
+                        is_send: true,
+                    },
+                    default: None,
+                    docstring: None,
+                }],
+                docstring: None,
+            }
+            .into(),
+        );
+        let boxed = |ty| Type::Box {
+            inner_type: Box::new(ty),
+        };
+        group.add_item(
+            FnMetadata {
+                module_path: module.into(),
+                name: "collect".into(),
+                orig_name: None,
+                is_async: true,
+                rust_async: true,
+                rust_return_is_result: false,
+                rust_stream_item_is_result: false,
+                inputs: vec![
+                    FnParamMetadata::simple("limit", boxed(Type::UInt32)),
+                    FnParamMetadata::simple(
+                        "request",
+                        boxed(Type::Record {
+                            module_path: module.into(),
+                            name: "Request".into(),
+                        }),
+                    ),
+                ],
+                return_type: Some(Type::UInt32),
+                throws: None,
+                checksum: None,
+                docstring: None,
+            }
+            .into(),
+        );
+        let package = normalize(BindingInput::new(&[Component {
+            ci: ComponentInterface::from_metadata(group).unwrap(),
+            config: JsConfig::default(),
+        }]))
+        .unwrap();
+        let operation = package.rust.engines[&EngineKind::Napi]
+            .operations
+            .iter()
+            .find(|op| op.source_key.name() == "collect")
+            .unwrap();
+        let facade = uniffi_js_facade::build(&package.api, &package.bridge, &package.rust).unwrap();
+        let [stream] = facade.ast.streams.as_slice() else {
+            panic!("the boxed request has exactly one input stream");
+        };
+        assert_eq!(stream.operation_id, operation.operation_id);
+        assert_eq!(stream.path, "argument[1].field[inputEvents]");
+        let [limit, request] = operation.arguments.as_slice() else {
+            panic!("expected a limit and a request");
+        };
+        assert!(matches!(request.rust_type, RustType::Boxed(_)));
+        assert!(matches!(
+            napi_argument(&package, operation, 0, limit, false)
+                .unwrap()
+                .binding,
+            napi_uniffi_engine::ArgumentBinding::LowerWith { .. }
+        ));
+        let op_id = operation.operation_id.index();
+        let expected = operation_host_lower_ident(op_id, 1);
+        let napi_uniffi_engine::ArgumentBinding::LowerWithHost { lower, .. } =
+            napi_argument(&package, operation, 1, request, false)
+                .unwrap()
+                .binding
+        else {
+            panic!("the boxed stream record must receive its session host");
+        };
+        assert_eq!(lower.segments.last().unwrap().ident, expected);
+        let check_generated = |source: String| {
+            let file = syn::parse_file(&source).unwrap();
+            let defines = |ident: Ident| {
+                file.items.iter().any(
+                    |item| matches!(item, syn::Item::Fn(function) if function.sig.ident == ident),
+                )
+            };
+            assert!(defines(expected.clone()));
+            assert!(defines(input_stream_helper_ident(op_id, stream.id.index())));
+            assert!(defines(ident_for_helper(op_id, "0", "lower")));
+            assert!(!defines(ident_for_helper(op_id, "1", "lower")));
+            let ConversionRecipe::Record(id) = request.conversion else {
+                panic!("Box must preserve the record conversion");
+            };
+            assert!(!defines(rust_ident(&format!(
+                "__uniffi_lower_type_{}",
+                id.index()
+            ))));
+        };
+        check_generated(napi_source(&package).unwrap());
+        #[cfg(feature = "ohos")]
+        {
+            let napi_ohos_uniffi_engine::OhosArgumentBinding::LowerWithHost { lower, .. } =
+                ohos_argument(&package, operation, 1, request, false)
+                    .unwrap()
+                    .binding
+            else {
+                panic!("the boxed stream record must receive its OHOS session host");
+            };
+            assert_eq!(lower.segments.last().unwrap().ident, expected);
+            check_generated(ohos_source(&package).unwrap());
+        }
+        let context = wasm_bindgen_uniffi_engine::ExpansionContext::new(
+            ".",
+            module,
+            "0.0.0",
+            std::iter::empty::<String>(),
+            "wasm32-unknown-unknown",
+        )
+        .unwrap();
+        syn::parse_file(&wasm_source::render(&package, context).unwrap()).unwrap();
     }
 
     #[test]
