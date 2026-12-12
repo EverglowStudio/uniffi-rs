@@ -156,7 +156,6 @@ open class {{ impl_class_name }}: Disposable, {% if !has_lifecycle && !(obj|has_
     private val callCounter = AtomicLong(1)
     {%- if has_lifecycle %}
     private val uniffiCloseLock = Any()
-    private var uniffiCloseResult: kotlinx.coroutines.CompletableDeferred<Unit>? = null
     {%- endif %}
 
     /**

@@ -818,6 +818,15 @@ mod filters {
     }
 
     #[askama::filter_fn]
+    pub(super) fn return_type_name(
+        ty: Option<&Type>,
+        _: &dyn askama::Values,
+        ci: &ComponentInterface,
+    ) -> Result<String, askama::Error> {
+        Ok(ty.map_or_else(|| "Unit".into(), |ty| ty.as_codetype().type_label(ci)))
+    }
+
+    #[askama::filter_fn]
     pub(super) fn canonical_name(
         as_ct: &impl AsCodeType,
         _: &dyn askama::Values,

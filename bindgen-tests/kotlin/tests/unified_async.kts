@@ -35,9 +35,15 @@ suspend fun lifecycleContract() = withTimeout(15_000) {
     val otherCleanup = UnifiedGate().also { it.open() }
     val other = UnifiedLifecycle(otherTracker, otherCleanup, false)
     try {
-        val first = launch { resource.close() }
+        val lease = resource.acquire(otherCleanup, otherCleanup)
+        resource.giveBack(lease, otherCleanup, otherCleanup)
+        assertEquals(UnifiedLeaseStatus.RETURNED, lease.finish())
+        assertEquals(UnifiedLeaseStatus.RETURNED, lease.finish())
+        assertTrue(lease.uniffiIsDestroyed)
+        val firstReport = CompletableDeferred<UnifiedCloseReport>()
+        val first = launch { firstReport.complete(resource.close()) }
         eventually { tracker.counts().started == 1u }
-        val second = launch(start = CoroutineStart.UNDISPATCHED) { resource.close() }
+        val second = async(start = CoroutineStart.UNDISPATCHED) { resource.close() }
         first.cancel()
         assertFalse(first.isCompleted)
         assertFalse(second.isCompleted)
@@ -45,8 +51,11 @@ suspend fun lifecycleContract() = withTimeout(15_000) {
         assertFailsWith<IllegalStateException> { resource.syncPing() }
         assertEquals(7u, other.ping())
         cleanup.open()
-        joinAll(first, second)
-        resource.close()
+        first.join()
+        val report = second.await()
+        assertEquals(UnifiedCloseReport(true, 1u), report)
+        assertSame(report, firstReport.await())
+        assertSame(report, resource.close())
         assertEquals(1u, tracker.counts().started)
         assertEquals(1u, tracker.counts().cleaned)
         assertEquals(1u, tracker.counts().dropped) // wrapper is still strongly held
@@ -71,14 +80,28 @@ suspend fun lifecycleContract() = withTimeout(15_000) {
     } finally { body.open(); live.close() }
 
     val failedTracker = UnifiedTracker()
-    val failed = UnifiedLifecycle(failedTracker, openGate, true)
-    val one = async { runCatching { failed.close() }.exceptionOrNull() }
-    val two = async { runCatching { failed.close() }.exceptionOrNull() }
-    val firstError = assertIs<UnifiedException.Closed>(one.await())
+    val failureGate = UnifiedGate()
+    val failed = UnifiedLifecycle(failedTracker, failureGate, true)
+    val failure = CompletableDeferred<Throwable?>()
+    val one = launch { failure.complete(runCatching { failed.close() }.exceptionOrNull()) }
+    val two = try {
+        eventually { failedTracker.counts().started == 1u }
+        async(start = CoroutineStart.UNDISPATCHED) {
+            runCatching { failed.close() }.exceptionOrNull()
+        }.also { one.cancel() }
+    } finally { failureGate.open() }
+    one.join()
+    val firstError = assertIs<UnifiedException.Closed>(failure.await())
     assertEquals(firstError.message, assertIs<UnifiedException.Closed>(two.await()).message)
     assertEquals(firstError.message, assertIs<UnifiedException.Closed>(runCatching { failed.close() }.exceptionOrNull()).message)
     assertEquals(1u, failedTracker.counts().started)
+    assertEquals(1u, failedTracker.counts().cleaned)
     assertEquals(1u, failedTracker.counts().dropped)
+
+    val successfulScope = UnifiedLifecycle(UnifiedTracker(), openGate, false)
+    assertEquals(7u, successfulScope.use { it.ping() })
+    assertTrue(successfulScope.uniffiIsDestroyed)
+    assertEquals(UnifiedCloseReport(true, 1u), successfulScope.close())
 
     val scopeTracker = UnifiedTracker()
     val scoped = UnifiedLifecycle(scopeTracker, openGate, true)

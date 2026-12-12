@@ -135,7 +135,6 @@ open class {{ cls.name_kt() }} : {{ cls.base_classes|join(", ") }} {
     private val callCounter = java.util.concurrent.atomic.AtomicLong(1)
     {%- if cls.lifecycle_close.is_some() %}
     private val uniffiCloseLock = Any()
-    private var uniffiCloseResult: kotlinx.coroutines.CompletableDeferred<Unit>? = null
     {%- endif %}
 
     /**

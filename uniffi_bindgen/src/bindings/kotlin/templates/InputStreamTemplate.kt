@@ -11,17 +11,17 @@ public object {{ ffi_converter_name }}: FfiConverter<Flow<{{ item_type_name }}>,
         uniffiCreateInputStream(
             value,
             { next -> lowerNext(next) },
+            {%- if let Some(error_type) = error_type %}
             { error ->
-                {%- if let Some(error_type) = error_type %}
                 if (error is {{ error_type|type_name(ci) }}) {
                     {{ error_type|lower_fn }}(error)
                 } else {
                     null
                 }
-                {%- else %}
-                null
-                {%- endif %}
             },
+            {%- else %}
+            { _ -> null },
+            {%- endif %}
         )
 
     override fun read(buf: ByteBuffer): Flow<{{ item_type_name }}> {

@@ -4,7 +4,8 @@
 
 # The native test crates enable unified-async and consume this shared contract.
 [bindings.lifecycle]
-close_methods = { UnifiedLifecycle = "close", UnifiedOwner = "close" }
+close_methods = { UnifiedLifecycle = "close", UnifiedOwner = "close", UnifiedLease = "finish" }
+cleanup_methods = ["UnifiedLifecycle.acquire", "UnifiedLifecycle.give_back"]
 
 #
 # Custom type configuration
@@ -99,6 +100,9 @@ BindingObjectToRename = "PyObject"
 "BindingObjectToRename.method.arg" = "py_arg"
 
 [bindings.swift.rename]
+"UnifiedLifecycle.acquire" = "take_lease"
+"UnifiedLifecycle.give_back" = "return_lease"
+
 # Rename a function and its args.
 binding_function_to_rename = "swiftFunction"
 "binding_function_to_rename.record" = "swiftRecord"

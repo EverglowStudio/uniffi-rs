@@ -13,7 +13,7 @@ func eventually(_ message: String, _ predicate: @Sendable () -> Bool) async thro
     let deadline = ContinuousClock.now + .seconds(10)
     while !predicate() {
         precondition(ContinuousClock.now < deadline, message)
-        try await Task.sleep(for: .milliseconds(1))
+        await Task.yield()
     }
 }
 
@@ -765,10 +765,41 @@ func testLocalCancellation() async throws {
     print("PASS local Task cancellation and owner.close wait !Send method/stream cleanup gates")
 }
 
+func testLeaseHandoff(_ resource: UnifiedLifecycle) async throws {
+    let acquired = UnifiedGate()
+    let deliver = UnifiedGate()
+    let returning = UnifiedGate()
+    let release = UnifiedGate()
+    let transfer = Task {
+        let lease = try await resource.takeLease(ready: acquired, handoff: deliver)
+        precondition(Task.isCancelled)
+        // Return the very same lease from the already cancelled task.
+        try await resource.returnLease(lease: lease, ready: returning, handoff: release)
+        do {
+            try await resource.returnLease(lease: lease, ready: returning, handoff: release)
+            preconditionFailure("lease was returned twice")
+        } catch UnifiedError.Closed {}
+        return lease
+    }
+    try await eventually("lease was not acquired") { acquired.isOpen() }
+    transfer.cancel()
+    deliver.open()
+    try await eventually("lease was not delivered") { returning.isOpen() }
+    release.open()
+    let lease = try await transfer.value
+    equal(try await lease.finish(), .returned)
+    equal(try await lease.finish(), .returned)
+
+    let other = try await resource.takeLease(ready: acquired, handoff: deliver)
+    equal(try await other.finish(), .outstanding)
+    print("PASS cancelled lease acquisition, delivery, return and typed failure")
+}
+
 func testResourceLifecycle() async throws {
     let tracker = UnifiedTracker()
     let cleanup = UnifiedGate()
     let resource = UnifiedLifecycle(tracker: tracker, cleanup: cleanup, fail: false)
+    try await testLeaseHandoff(resource)
     equal(try resource.syncPing(), 5)
     equal(resource.plainPing(), 3)
     let otherTracker = UnifiedTracker()
@@ -778,12 +809,16 @@ func testResourceLifecycle() async throws {
     let firstFinished = TestLocked(false)
     let first = Task {
         defer { firstFinished.update { $0 = true } }
-        try await resource.close()
+        return try await resource.close()
     }
     try await eventually("resource close did not start") { tracker.counts().started == 1 }
-    let second = Task { try await resource.close() }
+    let joining = SwiftGate()
+    let second = Task {
+        joining.open()
+        return try await resource.close()
+    }
+    await joining.wait()
     first.cancel()
-    try await staysPending(firstFinished)
     do {
         _ = try await resource.ping()
         preconditionFailure("new operation admitted after close started")
@@ -793,35 +828,46 @@ func testResourceLifecycle() async throws {
         preconditionFailure("new synchronous operation admitted after close started")
     } catch {}
     equal(try await other.ping(), 7)
+    precondition(!firstFinished.read())
     cleanup.open()
-    try await first.value
-    try await second.value
-    try await resource.close()
+    let expected = UnifiedCloseReport(acknowledged: true, sequence: 1)
+    equal(try await first.value, expected)
+    equal(try await second.value, expected)
+    equal(try await resource.close(), expected)
     withExtendedLifetime(resource) { counts(tracker, 1, 0, 1, 1) }
     equal(otherTracker.counts().dropped, 0)
-    try await other.close()
+    equal(try await other.close(), expected)
     equal(otherTracker.counts().dropped, 1)
 
     let liveTracker = UnifiedTracker()
     let live = UnifiedLifecycle(tracker: liveTracker, cleanup: openGate, fail: false)
     let body = UnifiedGate()
+    let ordinary = Task { try await live.pending(body: body) }
+    try await eventually("ordinary call did not start") { liveTracker.counts().polls == 1 }
+    ordinary.cancel()
+    await cancelled(ordinary)
     let pending = Task { try await live.pending(body: body) }
-    try await eventually("in-flight call did not start") { liveTracker.counts().polls == 1 }
-    try await live.close()
+    try await eventually("in-flight call did not start") { liveTracker.counts().polls == 2 }
+    equal(try await live.close(), expected)
     equal(liveTracker.counts().dropped, 0)
     body.open()
     equal(try await pending.value, 9)
     equal(liveTracker.counts().dropped, 1)
 
     let failedTracker = UnifiedTracker()
-    let failed = UnifiedLifecycle(tracker: failedTracker, cleanup: openGate, fail: true)
+    let failureGate = UnifiedGate()
+    let failed = UnifiedLifecycle(tracker: failedTracker, cleanup: failureGate, fail: true)
     let failedOne = Task { try await failed.close() }
+    try await eventually("failing close did not start") { failedTracker.counts().started == 1 }
     let failedTwo = Task { try await failed.close() }
+    failedOne.cancel()
+    failedTwo.cancel()
+    failureGate.open()
     for task in [failedOne, failedTwo] {
-        do { try await task.value; preconditionFailure("expected close failure") }
+        do { _ = try await task.value; preconditionFailure("expected close failure") }
         catch UnifiedError.Closed {}
     }
-    do { try await failed.close(); preconditionFailure("expected cached close failure") }
+    do { _ = try await failed.close(); preconditionFailure("expected cached close failure") }
     catch UnifiedError.Closed {}
     withExtendedLifetime(failed) { counts(failedTracker, 1, 0, 1, 1) }
 

@@ -1,9 +1,12 @@
+    {%- let close_type = meth.return_type()|return_type_name(ci) %}
+    private var uniffiCloseResult: kotlinx.coroutines.CompletableDeferred<{{ close_type }}>? = null
+
     // The first caller performs cleanup in NonCancellable; other callers join
     // its result. No object lock is held across suspension.
     override suspend fun {{ meth.name()|fn_name }}() = kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
         var uniffiCloseHandle: Long? = null
         val completion = synchronized(uniffiCloseLock) {
-            uniffiCloseResult ?: kotlinx.coroutines.CompletableDeferred<Unit>().also {
+            uniffiCloseResult ?: kotlinx.coroutines.CompletableDeferred<{{ close_type }}>().also {
                 uniffiCloseHandle = uniffiCloneHandle()
                 uniffiCloseResult = it
             }

@@ -179,7 +179,12 @@ public convenience init{{ callable|input_stream_generics }}(
                 )
             },
             pollFunc: {{ callable.ffi_rust_future_poll(ci) }},
+            {%- if config.lifecycle_cleanups.contains(callable.ffi_func().name()) %}
+            // A cancelled caller still owns the acquired resource or awaits its return.
+            cancelFunc: { _ in },
+            {%- else %}
             cancelFunc: {{ callable.ffi_rust_future_cancel(ci) }},
+            {%- endif %}
             completeAndFreeFunc: {{ callable.ffi_rust_future_complete_and_free(ci) }},
             freeFunc: {{ callable.ffi_rust_future_free(ci) }},
             {%- if stream_handle %}

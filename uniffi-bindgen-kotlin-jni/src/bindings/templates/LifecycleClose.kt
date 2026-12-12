@@ -1,7 +1,9 @@
+    private var uniffiCloseResult: kotlinx.coroutines.CompletableDeferred<{{ meth.callable.return_type_kt() }}>? = null
+
     override suspend fun {{ meth.callable.name_kt() }}() = kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
         var uniffiCloseHandle: kotlin.Long? = null
         val completion = synchronized(uniffiCloseLock) {
-            uniffiCloseResult ?: kotlinx.coroutines.CompletableDeferred<Unit>().also {
+            uniffiCloseResult ?: kotlinx.coroutines.CompletableDeferred<{{ meth.callable.return_type_kt() }}>().also {
                 uniffiCloseHandle = uniffiCloneHandle()
                 uniffiCloseResult = it
             }

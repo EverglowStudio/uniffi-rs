@@ -268,17 +268,18 @@ fn parse_config(ci: &ComponentInterface, root_toml: toml::Value) -> Result<Confi
     };
     let lifecycle = crate::LifecycleConfig::from_root_toml(&root_toml)?;
     config.lifecycle_closes = lifecycle.close_ffi_functions(ci)?;
-    config.lifecycle_methods = ci
-        .object_definitions()
-        .iter()
-        .filter(|object| lifecycle.close_method(object.name()).is_some())
-        .flat_map(|object| {
-            object
-                .methods()
-                .into_iter()
-                .map(|method| method.ffi_func().name().to_owned())
-        })
-        .collect();
+    for object in ci.object_definitions() {
+        let has_close = lifecycle.close_method(object.name()).is_some();
+        for method in object.methods() {
+            let ffi_name = method.ffi_func().name();
+            if has_close {
+                config.lifecycle_methods.insert(ffi_name.to_owned());
+            }
+            if lifecycle.is_cleanup(object.name(), method.name()) {
+                config.lifecycle_cleanups.insert(ffi_name.to_owned());
+            }
+        }
+    }
     config
         .module_name
         .get_or_insert_with(|| ci.namespace().into());

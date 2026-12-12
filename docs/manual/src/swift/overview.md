@@ -33,17 +33,31 @@ with an asynchronous business close method can opt into deterministic cleanup:
 ```toml
 [bindings.lifecycle]
 close_methods = { Client = "close" }
+cleanup_methods = ["Client.acquire_lease", "Client.return_lease"]
 ```
 
-Use source names, before Swift renames. The method must be asynchronous, accept
-no arguments, and return `()` or `Result<(), E>`. `try await client.close()` runs
-business cleanup and releases the wrapper's Rust reference even when the wrapper
-remains in a property. No second disposal call is needed. Concurrent and repeated
-closes await the same task and observe its result, including failure. Cancelling a
-waiter does not cancel that shared task. New operations are rejected once close
-starts; an already admitted FFI call retains its own reference. Calling a closed
+Use source names before Swift renames. A close method must be asynchronous and
+take no arguments. It can return unit or a data value such as a record or enum,
+including through `Result<T, E>`. For example, a Rust method returning
+`Result<CloseReport, CloseError>` exposes its report as
+`let report = try await client.close()` and throws `CloseError` on business failure.
+Close a resource with its own report independently of its parent. It cannot be
+the result of an `owned_methods` entry.
+
+Concurrent and repeated closes await the same task and observe its result,
+including failure. Cancelling a waiter does not cancel that shared task.
+The task releases the wrapper's Rust reference once, even on failure or if
+the wrapper remains in a property. New operations are rejected once close
+starts. An already admitted FFI call retains its own reference. Calling a closed
 resource through a nonthrowing synchronous API is a programming error, as with
 other unexpected errors in nonthrowing Swift APIs.
+
+Use `cleanup_methods` for individual async operations that must finish even if the
+Swift caller is already cancelled or gets cancelled during the call. Each call
+runs separately and delivers its Rust result or error. Mark both sides of a
+resource handoff so the caller can receive a lease and return it before acting
+on cancellation. This setting leaves `Task.isCancelled` unchanged and does not
+release the receiver or register a shared close.
 
 Ordinary async call cancellation still cancels the Rust operation. Await the
 cancelled `Task.value` to confirm that Rust and callback cleanup has completed.

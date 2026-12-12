@@ -168,6 +168,8 @@ pub struct Config {
     #[serde(skip)]
     pub(super) lifecycle_closes: BTreeSet<String>,
     #[serde(skip)]
+    pub(super) lifecycle_cleanups: BTreeSet<String>,
+    #[serde(skip)]
     pub(super) lifecycle_methods: BTreeSet<String>,
     pub(super) module_name: Option<String>,
     ffi_module_name: Option<String>,
