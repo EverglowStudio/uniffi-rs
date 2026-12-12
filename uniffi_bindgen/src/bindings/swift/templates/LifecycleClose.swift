@@ -9,7 +9,13 @@
             let uniffiCloseHandle = try rustCall { {{ obj.ffi_object_clone().name() }}(handle, $0) }
             let task = Task.detached { [self] in
                 defer { uniffiReleaseHandle() }
+                {%- if config.has_managed_streams(obj) %}
+                return try await uniffiStreams.close {
+                    {% call swift::call_async(meth, false, true) %}{% endcall %}
+                }
+                {%- else %}
                 return {% call swift::call_async(meth, false, true) %}{% endcall %}
+                {%- endif %}
             }
             uniffiCloseTask = task
             return task

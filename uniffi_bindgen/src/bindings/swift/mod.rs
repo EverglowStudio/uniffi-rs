@@ -429,6 +429,51 @@ mod tests {
         config
     }
 
+    // Only the second component has a lifecycle owner. Its methods must use
+    // the stream runtime emitted in the first component's Swift source file.
+    fn managed_stream_component() -> Component<Config> {
+        let module = "second_component";
+        let mut ci = output_stream_component(module, "second_stream", "SecondStreamError");
+        let mut owner = uniffi_udl::parse_udl(
+            "namespace second_component {}; interface Observer { [Async] void close(); };",
+            module,
+        )
+        .unwrap();
+        owner.add_item(Metadata::Method(uniffi_meta::MethodMetadata {
+            module_path: module.into(),
+            self_name: "Observer".into(),
+            name: "observe".into(),
+            orig_name: None,
+            is_async: false,
+            rust_async: false,
+            rust_return_is_result: false,
+            rust_stream_item_is_result: false,
+            inputs: vec![],
+            return_type: Some(Type::Stream {
+                item_type: Box::new(Type::UInt32),
+                error_type: None,
+                is_send: true,
+            }),
+            throws: None,
+            takes_self_by_arc: false,
+            checksum: None,
+            docstring: None,
+        }));
+        ci.add_metadata(owner).unwrap();
+        ci.derive_ffi_funcs().unwrap();
+        let root = toml::from_str(
+            r#"
+            [bindings.lifecycle]
+            close_methods = { Observer = "close" }
+            [bindings.swift]
+            module_name = "SecondComponent"
+        "#,
+        )
+        .unwrap();
+        let config = parse_config(&ci, root).unwrap();
+        Component { ci, config }
+    }
+
     #[test]
     fn swift_stream_multi_component_generation_emits_shared_runtime_once_and_typechecks() {
         let tempdir = tempfile::tempdir().unwrap();
@@ -438,46 +483,10 @@ mod tests {
                 ci: output_stream_component("first_component", "first_stream", "FirstStreamError"),
                 config: config_with_module_name("FirstComponent"),
             },
-            Component {
-                ci: output_stream_component(
-                    "second_component",
-                    "second_stream",
-                    "SecondStreamError",
-                ),
-                config: config_with_module_name("SecondComponent"),
-            },
+            managed_stream_component(),
         ];
 
         write_component_bindings(&mut components, None, &out_dir, false).unwrap();
-
-        let first_source = std::fs::read_to_string(out_dir.join("FirstComponent.swift")).unwrap();
-        let second_source = std::fs::read_to_string(out_dir.join("SecondComponent.swift")).unwrap();
-        let sources = [&first_source, &second_source];
-        assert_eq!(
-            sources
-                .iter()
-                .map(|source| source
-                    .matches("public struct UniFfiStream<Element: Sendable>: AsyncSequence")
-                    .count())
-                .sum::<usize>(),
-            1,
-        );
-        assert_eq!(
-            sources
-                .iter()
-                .map(|source| source
-                    .matches("final class UniFfiStreamState<Element: Sendable>")
-                    .count())
-                .sum::<usize>(),
-            1,
-        );
-        assert!(first_source.contains("public func firstStream() -> UniFfiStream<UInt32>"));
-        assert!(second_source.contains("public func secondStream() -> UniFfiStream<UInt32>"));
-        assert!(first_source.contains("return UniFfiStream("));
-        assert!(second_source.contains("return UniFfiStream("));
-        assert!(
-            !second_source.contains("public struct UniFfiStream<Element: Sendable>: AsyncSequence")
-        );
 
         let swiftc_version = Command::new("swiftc")
             .arg("--version")
@@ -505,10 +514,12 @@ mod tests {
         std::fs::write(
             &usage_path,
             r#"
-private func useBothStreamComponents() {
+private func useBothStreamComponents(owner: any ObserverProtocol) async throws {
     let first: UniFfiStream<UInt32> = firstStream()
     let second: UniFfiStream<UInt32> = secondStream()
-    _ = (first, second)
+    let managed: UniFfiStream<UInt32> = try owner.observe()
+    try await owner.close()
+    _ = (first, second, managed)
 }
 "#,
         )

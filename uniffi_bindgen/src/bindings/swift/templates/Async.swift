@@ -164,6 +164,69 @@ protocol UniffiAsyncSequenceClose: Sendable {
     func close() async throws
 }
 
+// Shared across the generated component files. A factory joins before cloning
+// the object handle and registers its subscription before leaving. ARC may drop
+// an unused stream at any time, but its cleanup still belongs to this group.
+final class UniFfiStreamOwner: @unchecked Sendable {
+    private let lock = NSLock()
+    private let pending = DispatchGroup()
+    private var closing = false
+    private var subscriptions: [ObjectIdentifier: @Sendable () -> Void] = [:]
+    private var failure: Swift.Error?
+
+    func beginFactory() -> Bool {
+        lock.withLock {
+            guard !closing else { return false }
+            pending.enter()
+            return true
+        }
+    }
+
+    func endFactory() { pending.leave() }
+
+    fileprivate func register<T>(_ state: UniFfiStreamState<T>) {
+        pending.enter()
+        let closeNow = lock.withLock {
+            if closing { return true }
+            subscriptions[ObjectIdentifier(state)] = { [weak state] in state?.closeFromOwner() }
+            return false
+        }
+        if closeNow { state.closeFromOwner() }
+    }
+
+    fileprivate func detach(_ state: AnyObject) {
+        // Remove the key before deinit can release the object's address.
+        lock.withLock { subscriptions[ObjectIdentifier(state)] = nil }
+    }
+
+    fileprivate func recordFailure(_ error: Swift.Error) {
+        lock.withLock { if failure == nil { failure = error } }
+    }
+
+    fileprivate func finished() { pending.leave() }
+
+    func close<T: Sendable>(_ businessClose: () async throws -> T) async throws -> T {
+        // Business close may need to deliver a final event. Drain on either result.
+        let result: Result<T, Swift.Error>
+        do { result = .success(try await businessClose()) }
+        catch { result = .failure(error) }
+
+        let callbacks = lock.withLock {
+            closing = true
+            let callbacks = subscriptions.values
+            subscriptions = [:]
+            return callbacks
+        }
+        for callback in callbacks { callback() }
+        await withCheckedContinuation { continuation in
+            pending.notify(queue: .global()) { continuation.resume() }
+        }
+        let value = try result.get()
+        if let error = lock.withLock({ failure }) { throw error }
+        return value
+    }
+}
+
 public struct UniFfiStream<Element: Sendable>: AsyncSequence, Sendable, UniffiAsyncSequenceClose {
     public struct Iterator: AsyncIteratorProtocol, Sendable {
         fileprivate let lifetime: UniFfiStreamIteratorLifetime<Element>
@@ -188,11 +251,13 @@ public struct UniFfiStream<Element: Sendable>: AsyncSequence, Sendable, UniffiAs
     // an owned, cancellable Task around their iterator.
     init(
         rustSubscriptionHandle handle: UInt64,
+        owner: UniFfiStreamOwner? = nil,
         next: @escaping @Sendable (UInt64) async throws -> __UniffiStreamNext<Element>,
         cancel: @escaping @Sendable (UInt64) -> Void,
         close: @escaping @Sendable (UInt64) async throws -> Void
     ) {
-        state = UniFfiStreamState(handle: handle, next: next, cancel: cancel, close: close, execution: .rustSubscription)
+        state = UniFfiStreamState(handle: handle, next: next, cancel: cancel, close: close, execution: .rustSubscription, owner: owner)
+        owner?.register(state)
     }
 
     /// Type erase a single-consumer Swift producer without prefetching.
@@ -312,6 +377,8 @@ fileprivate final class UniFfiStreamState<Element: Sendable>: @unchecked Sendabl
     private let cancelFunc: @Sendable (UInt64) -> Void
     private let closeFunc: @Sendable (UInt64) async throws -> Void
     private let execution: UniFfiStreamNextExecution
+    private let owner: UniFfiStreamOwner?
+    private var closedByOwner = false
     private var iteratorClaimed = false
     private let handle: UInt64
     private var stopped = false
@@ -326,13 +393,15 @@ fileprivate final class UniFfiStreamState<Element: Sendable>: @unchecked Sendabl
         next: @escaping @Sendable (UInt64) async throws -> __UniffiStreamNext<Element>,
         cancel: @escaping @Sendable (UInt64) -> Void,
         close: @escaping @Sendable (UInt64) async throws -> Void,
-        execution: UniFfiStreamNextExecution
+        execution: UniFfiStreamNextExecution,
+        owner: UniFfiStreamOwner? = nil
     ) {
         self.handle = handle
         nextFunc = next
         cancelFunc = cancel
         closeFunc = close
         self.execution = execution
+        self.owner = owner
     }
 
     deinit { cancel() }
@@ -420,6 +489,9 @@ fileprivate final class UniFfiStreamState<Element: Sendable>: @unchecked Sendabl
             })
         } catch {
             outcome = .failure(error)
+            // Rust may have removed the subscription after a failed cleanup.
+            // A subsequent close of that handle can no longer recover the error.
+            if !(error is CancellationError) { owner?.recordFailure(error) }
         }
         // The native next closure has now returned, including the Rust driver's
         // consuming terminal and host lift. Never acknowledge from inside that
@@ -446,10 +518,18 @@ fileprivate final class UniFfiStreamState<Element: Sendable>: @unchecked Sendabl
         } else {
             if cancelled || Task.isCancelled {
                 lock.withLock { stopped = true }
+                let streamError: Swift.Error?
+                switch outcome! {
+                case let .success(.error(error)) where owner != nil: streamError = error
+                case let .failure(error) where owner != nil && !(error is CancellationError): streamError = error
+                default: streamError = nil
+                }
                 // Release an unclaimed result before waking a concurrent closer.
                 outcome = nil
                 finishRustNext(acknowledgesTerminal: false)
                 try await close()
+                if let streamError { throw streamError }
+                if lock.withLock({ closedByOwner }) && !Task.isCancelled { return nil }
                 throw CancellationError()
             }
             let acknowledgesTerminal: Bool
@@ -486,37 +566,67 @@ fileprivate final class UniFfiStreamState<Element: Sendable>: @unchecked Sendabl
         let continuation = rustNextCloseWaiter?.finishLocked()
         rustNextCloseWaiter = nil
         // Preserve any existing close owner's success or failure.
-        if acknowledgesTerminal && closeTask == nil { rustTerminalAcknowledged = true }
+        if acknowledgesTerminal && closeTask == nil {
+            rustTerminalAcknowledged = true
+            owner?.detach(self)
+            owner?.finished()
+        }
         return continuation
     }
 
+    // Caller holds the state lock. The task outlives cancellation of any waiter.
     private func startClose() -> Task<Void, Error>? {
-        lock.withLock {
-            if let task = closeTask { return task }
-            if rustTerminalAcknowledged { return nil }
-            stopped = true
-            let pending = nextTask
-            let pendingRust = rustNextInFlight ? UniFfiRustNextCloseWaiter(lock: lock) : nil
-            rustNextCloseWaiter = pendingRust
-            let handle = handle
-            let cancel = cancelFunc
-            let close = closeFunc
-            // This task owns cleanup independently of any caller's cancellation.
-            let task = Task {
+        if let task = closeTask { return task }
+        if rustTerminalAcknowledged { return nil }
+        stopped = true
+        let pending = nextTask
+        let pendingRust = rustNextInFlight ? UniFfiRustNextCloseWaiter(lock: lock) : nil
+        rustNextCloseWaiter = pendingRust
+        let handle = handle
+        let cancel = cancelFunc
+        let close = closeFunc
+        let owner = owner
+        owner?.detach(self)
+        let task = Task {
+            if let owner {
+                // Native close requests cancellation and owns its acknowledgement.
+                // A fire-and-forget cancel could consume a cleanup error first.
+                defer { owner.finished() }
+                do { try await close(handle) }
+                catch {
+                    owner.recordFailure(error)
+                    await pendingRust?.wait()
+                    throw error
+                }
+                await pendingRust?.wait()
+            } else {
                 pending?.cancel()
                 cancel(handle)
                 _ = try? await pending?.value
                 await pendingRust?.wait()
                 try await close(handle)
             }
-            closeTask = task
-            return task
+        }
+        closeTask = task
+        return task
+    }
+
+    func closeFromOwner() {
+        lock.withLock {
+            if !stopped { closedByOwner = true }
+            _ = startClose()
         }
     }
 
-    func cancel() { _ = startClose() }
+    func cancel() {
+        lock.withLock {
+            closedByOwner = false
+            _ = startClose()
+        }
+    }
+
     func close() async throws {
-        if let task = startClose() { try await task.value }
+        if let task = lock.withLock({ startClose() }) { try await task.value }
     }
 }
 {%- endif %}

@@ -1,5 +1,8 @@
 //! Explicit resource close contracts reuse the unified async gates and counters.
-use super::{Arc, Ordering, UnifiedError, UnifiedGate, UnifiedTracker};
+use super::{
+    current_context, stream, Arc, Future, Ordering, TrackedDrop, UniFfiStream, UnifiedError,
+    UnifiedGate, UnifiedTracker,
+};
 use std::sync::atomic::AtomicBool;
 
 #[derive(uniffi::Record)]
@@ -111,5 +114,57 @@ impl UnifiedLifecycle {
 impl Drop for UnifiedLifecycle {
     fn drop(&mut self) {
         self.tracker.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[uniffi::export]
+impl UnifiedLifecycle {
+    pub fn observe_pending(
+        &self,
+        tracker: Arc<UnifiedTracker>,
+        body: Arc<UnifiedGate>,
+        cleanup: Arc<UnifiedGate>,
+        fail_cleanup: bool,
+    ) -> UniFfiStream<u32, UnifiedError> {
+        let guard = TrackedDrop {
+            tracker: tracker.clone(),
+            gate: cleanup,
+        };
+        tracker.started.fetch_add(1, Ordering::SeqCst);
+        let mut pending = Box::pin(async move {
+            if fail_cleanup {
+                current_context()
+                    .unwrap()
+                    .defer_cleanup(async {
+                        // Exercise the runtime's cleanup panic boundary without
+                        // invoking the process-wide panic hook in the host test.
+                        std::panic::resume_unwind(Box::new("observation cleanup failed"));
+                    })
+                    .unwrap();
+            }
+            tracker.polls.fetch_add(1, Ordering::SeqCst);
+            body.wait().await;
+        });
+        Box::pin(stream::poll_fn(move |cx| {
+            // Signal destruction only after Rust commits the terminal step.
+            // The inner future finishes before the stream driver commits it.
+            let _guard = &guard;
+            pending
+                .as_mut()
+                .poll(cx)
+                .map(|_| Some(Err(UnifiedError::Item)))
+        }))
+    }
+
+    pub async fn observe_after(
+        &self,
+        ready: Arc<UnifiedGate>,
+        handoff: Arc<UnifiedGate>,
+        tracker: Arc<UnifiedTracker>,
+        cleanup: Arc<UnifiedGate>,
+        fail: bool,
+    ) -> Result<UniFfiStream<Option<u32>, UnifiedError>, UnifiedError> {
+        ready.open();
+        super::unified_values_factory(2, fail, handoff, tracker, cleanup).await
     }
 }

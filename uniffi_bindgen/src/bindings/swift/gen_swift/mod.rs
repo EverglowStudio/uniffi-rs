@@ -233,6 +233,17 @@ impl Config {
             .any(|method| self.is_lifecycle_close(method.ffi_func().name()))
     }
 
+    fn has_managed_streams(&self, object: &Object) -> bool {
+        self.has_lifecycle(object) && object.methods().iter().any(|method| method.is_stream())
+    }
+
+    // Even an infallible synchronous stream factory can reject a closed owner.
+    fn is_throwing(&self, callable: &impl Callable) -> bool {
+        callable.throws_type().is_some()
+            || callable.is_async()
+            || (callable.is_stream() && self.is_lifecycle_method(callable.ffi_func().name()))
+    }
+
     fn is_lifecycle_close(&self, ffi_name: &str) -> bool {
         self.lifecycle_closes.contains(ffi_name)
     }

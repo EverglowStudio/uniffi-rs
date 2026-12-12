@@ -77,13 +77,21 @@
 {%- macro stream_func_decl(func_decl, callable, indent) %}
 {%- call docstring(callable, indent) %}{% endcall %}
 {%- let stream_item_type = callable.stream_item_type().unwrap() %}
+{%- let managed = config.is_lifecycle_method(callable.ffi_func().name()) %}
 {{ func_decl }} {{ callable.name()|fn_name }}{{ callable|input_stream_generics }}(
     {%- call arg_list_decl(callable) %}{% endcall -%})
     {%- call is_async(callable) %}{% endcall %}
     {%- call throws(callable) %}{% endcall %} -> {{ callable.return_type().unwrap()|type_name }}{{ callable|input_stream_where_clause }} {
+    {%- if managed %}
+    guard self.uniffiStreams.beginFactory() else { throw UniffiInternalError.objectClosed }
+    defer { self.uniffiStreams.endFactory() }
+    {%- endif %}
     let __streamHandle: UInt64 = {% if callable.is_async() %}{% call call_async(callable, true) %}{% endcall %}{% else %}{% call to_ffi_call(callable) %}{% endcall %}{% endif %}
     return UniFfiStream(
         rustSubscriptionHandle: __streamHandle,
+        {%- if managed %}
+        owner: self.uniffiStreams,
+        {%- endif %}
         next: { __streamHandle in
             try await uniffiRustCallAsync(
                 rustFutureFunc: { {{ callable.ffi_stream_next_func() }}(__streamHandle) },
@@ -274,11 +282,11 @@ as CancellationError instead of using try! and trapping, so async callable
 entrypoints are throwing even when their Rust return type is otherwise infallible.
 #}
 {%- macro throws(func) %}
-{%- if func.throws() || func.is_async() %}throws {% endif %}
+{%- if config.is_throwing(func) %}throws {% endif %}
 {%- endmacro -%}
 
 {%- macro is_try(func) %}
-{%- if func.throws() %}try {% else %}try! {% endif %}
+{%- if config.is_throwing(func) %}try {% else %}try! {% endif %}
 {%- endmacro -%}
 
 {%- macro docstring_value(maybe_docstring, indent_spaces) %}

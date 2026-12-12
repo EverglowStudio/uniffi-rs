@@ -795,6 +795,170 @@ func testLeaseHandoff(_ resource: UnifiedLifecycle) async throws {
     print("PASS cancelled lease acquisition, delivery, return and typed failure")
 }
 
+func pullObservation(_ stream: UniFfiStream<UInt32>, _ tracker: UnifiedTracker) -> Task<UInt32?, Error> {
+    Task {
+        var iterator = stream.makeAsyncIterator()
+        defer { equal(tracker.counts().cleaned, 1, "next preceded cleanup") }
+        return try await iterator.next()
+    }
+}
+
+func testObservationClose() async throws {
+    let ready = UnifiedGate()
+    ready.open()
+    let ownerTracker = UnifiedTracker()
+    let owner = UnifiedLifecycle(tracker: ownerTracker, cleanup: ready, fail: false)
+    let other = UnifiedLifecycle(tracker: UnifiedTracker(), cleanup: ready, fail: false)
+    let independent = try await other.observeAfter(
+        ready: ready, handoff: ready, tracker: UnifiedTracker(), cleanup: ready, fail: false)
+
+    let cleanup = UnifiedGate(), lastCleanup = UnifiedGate()
+    let observed = UnifiedTracker(), explicit = UnifiedTracker(), cancelledTask = UnifiedTracker()
+    let abandoned = UnifiedTracker()
+    // Dropping the last Swift reference starts cleanup even while the owner is live.
+    _ = try owner.observePending(tracker: abandoned, body: UnifiedGate(), cleanup: lastCleanup, failCleanup: false)
+    try await eventually("owner retained an abandoned observation") { abandoned.counts().dropped == 1 }
+    let stream = try owner.observePending(tracker: observed, body: UnifiedGate(), cleanup: cleanup, failCleanup: false)
+    let cancelledStream = try owner.observePending(tracker: explicit, body: UnifiedGate(), cleanup: cleanup, failCleanup: false)
+    let taskStream = try owner.observePending(tracker: cancelledTask, body: UnifiedGate(), cleanup: cleanup, failCleanup: false)
+    let next = pullObservation(stream, observed)
+    let cancelledNext = pullObservation(cancelledStream, explicit)
+    let cancelledPull = pullObservation(taskStream, cancelledTask)
+    try await eventually("observations did not start") {
+        [observed, explicit, cancelledTask].allSatisfy { $0.counts().polls == 1 }
+    }
+    cancelledStream.cancel()
+    try await eventually("explicit cancellation did not start cleanup") { explicit.counts().dropped == 1 }
+    let close = Task {
+        defer {
+            for tracker in [observed, explicit, cancelledTask] { counts(tracker, 1, 1, 1, 1) }
+            counts(abandoned, 1, 0, 1, 1)
+        }
+        return try await owner.close()
+    }
+    try await eventually("owner did not stop both pending observations") {
+        observed.counts().dropped == 1 && cancelledTask.counts().dropped == 1
+    }
+    close.cancel()
+    cancelledPull.cancel()
+    let join = Task { try await owner.close() }
+    join.cancel()
+    equal(try await drain(independent), [nil, 1])
+    equal(ownerTracker.counts().dropped, 0)
+    counts(observed, 1, 1, 1, 0)
+    cleanup.open()
+    equal(try await next.value, nil)
+    await cancelled(cancelledNext)
+    await cancelled(cancelledPull)
+    counts(abandoned, 1, 0, 1, 0)
+    equal(ownerTracker.counts().dropped, 0)
+    lastCleanup.open()
+    let report = UnifiedCloseReport(acknowledged: true, sequence: 1)
+    equal(try await close.value, report)
+    equal(try await join.value, report)
+    equal(try await other.close(), report)
+    try await stream.close()
+    counts(ownerTracker, 1, 0, 1, 1)
+    do {
+        _ = try owner.observePending(tracker: observed, body: ready, cleanup: ready, failCleanup: false)
+        preconditionFailure("closed resource admitted a synchronous stream")
+    } catch {}
+    do {
+        _ = try await owner.observeAfter(ready: ready, handoff: ready, tracker: observed, cleanup: ready, fail: false)
+        preconditionFailure("closed resource admitted an asynchronous stream")
+    } catch {}
+    counts(observed, 1, 1, 1, 1)
+    print("PASS owner EOF, explicit stream and Task cancellation, cancelled close waiters and isolation")
+}
+
+func testObservationFactories() async throws {
+    let open = UnifiedGate()
+    open.open()
+    let owner = UnifiedLifecycle(tracker: UnifiedTracker(), cleanup: open, fail: false)
+    let sentinel = UnifiedTracker()
+    let existing = try owner.observePending(tracker: sentinel, body: UnifiedGate(), cleanup: open, failCleanup: false)
+    let tracker = UnifiedTracker()
+    let ready = UnifiedGate(), handoff = UnifiedGate(), cleanup = UnifiedGate()
+    do {
+        _ = try await owner.observeAfter(ready: open, handoff: open, tracker: tracker, cleanup: open, fail: true)
+        preconditionFailure("factory failure lost")
+    } catch UnifiedError.Factory {}
+    let pending = UnifiedGate()
+    let interrupted = Task {
+        try await owner.observeAfter(ready: pending, handoff: UnifiedGate(), tracker: tracker, cleanup: open, fail: false)
+    }
+    let factory = Task {
+        try await owner.observeAfter(ready: ready, handoff: handoff, tracker: tracker, cleanup: cleanup, fail: false)
+    }
+    try await eventually("factories not admitted") { ready.isOpen() && pending.isOpen() }
+    let close = Task {
+        defer { counts(tracker, 1, 0, 1, 1) }
+        return try await owner.close()
+    }
+    // The unpolled sibling's destruction proves the owner has started draining.
+    try await eventually("existing observation survived owner close") { sentinel.counts().cleaned == 1 }
+    close.cancel()
+    interrupted.cancel()
+    await cancelled(interrupted)
+    handoff.open()
+    let late = try await factory.value
+    try await eventually("late subscription escaped owner close") { tracker.counts().dropped == 1 }
+    cleanup.open()
+    equal(try await drain(late), [])
+    try await existing.close()
+    equal(try await close.value, UnifiedCloseReport(acknowledged: true, sequence: 1))
+    print("PASS failed, cancelled and in-flight factories and unpolled stream cleanup")
+}
+
+func testObservationFailures() async throws {
+    for failCleanup in [false, true] {
+        let open = UnifiedGate()
+        open.open()
+        let owner = UnifiedLifecycle(tracker: UnifiedTracker(), cleanup: open, fail: !failCleanup)
+        let sentinel = UnifiedTracker(), tracker = UnifiedTracker()
+        let existing = try owner.observePending(tracker: sentinel, body: UnifiedGate(), cleanup: open, failCleanup: false)
+        let cleanup = UnifiedGate()
+        let stream = try owner.observePending(
+            tracker: tracker, body: failCleanup ? UnifiedGate() : open, cleanup: cleanup, failCleanup: failCleanup)
+        let next = pullObservation(stream, tracker)
+        // A committed business error is held inside Rust until cleanup completes.
+        try await eventually("observation did not reach its gate") {
+            failCleanup ? tracker.counts().polls == 1 : tracker.counts().dropped == 1
+        }
+        let close = Task {
+            defer { counts(tracker, 1, 1, 1, 1) }
+            return try await owner.close()
+        }
+        try await eventually("owner did not drain on failure") {
+            sentinel.counts().cleaned == 1 && tracker.counts().dropped == 1
+        }
+        close.cancel()
+        cleanup.open()
+        do {
+            _ = try await next.value
+            preconditionFailure("stream failure became EOF (cleanup failure \(failCleanup))")
+        } catch UnifiedError.Item { precondition(!failCleanup) }
+        catch is CancellationError { preconditionFailure("stream failure became cancellation") }
+        catch { precondition(failCleanup) }
+        for waiter in [close, Task { try await owner.close() }] {
+            do { _ = try await waiter.value; preconditionFailure("owner lost failure") }
+            catch UnifiedError.Closed { precondition(!failCleanup) }
+            catch is CancellationError { preconditionFailure("cleanup cancelled with its waiter") }
+            catch { precondition(failCleanup) }
+        }
+        do {
+            try await stream.close()
+            precondition(!failCleanup, "subscription lost its cleanup failure")
+        } catch is CancellationError {
+            preconditionFailure("subscription cleanup became cancellation")
+        } catch {
+            precondition(failCleanup)
+        }
+        try await existing.close()
+    }
+    print("PASS committed item error, typed business close failure and shared stream cleanup failure")
+}
+
 func testResourceLifecycle() async throws {
     let tracker = UnifiedTracker()
     let cleanup = UnifiedGate()
@@ -900,6 +1064,9 @@ Task.detached {
     defer { completion.leave() }
     do {
         try await testResourceLifecycle()
+        try await testObservationClose()
+        try await testObservationFactories()
+        try await testObservationFailures()
         try await testFutures()
         try await testDefaultRuntime()
         try await testTokioFutures()
@@ -917,7 +1084,7 @@ Task.detached {
         try await testLocalCancellation()
         equal(uniffiInputStreamHandleCountUniffiBindgenTests(), 0)
         equal(uniffiForeignFutureHandleCountUniffiBindgenTests(), 0)
-        print("S04 Swift shared fixture: 16 groups passed")
+        print("S04 Swift shared fixture: 19 groups passed")
     } catch {
         preconditionFailure("S04 Swift shared fixture failed: \(error)")
     }

@@ -14,6 +14,9 @@ open class {{ impl_class_name }}: {{ protocol_name }}, {{ config.conformance_lis
     // Cloning and releasing the owner's handle share a lock. Each admitted FFI
     // call owns its clone, so close never invalidates an in-flight call.
     private let uniffiLifecycleLock = NSLock()
+    {%- if config.has_managed_streams(obj) %}
+    private let uniffiStreams = UniFfiStreamOwner()
+    {%- endif %}
     fileprivate var handle: UInt64
     {%- else %}
     fileprivate let handle: UInt64
