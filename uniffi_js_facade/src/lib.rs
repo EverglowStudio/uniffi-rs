@@ -3160,6 +3160,8 @@ api.echo(business, business);
                 ));
                 assert!(text.contains("function __arkCallbackFailure(error: Error)"));
                 assert!(text.contains("function __arkAsUniffiError(error: Error)"));
+                // DevEco rejects a bare catch value even when tsc permits it.
+                assert!(!text.contains("throw error;"), "arkts-limited-throw");
                 assert!(text.contains(
                     "function __arkLowerBytes(value: Uint8Array): ArkValue { return value; }"
                 ));

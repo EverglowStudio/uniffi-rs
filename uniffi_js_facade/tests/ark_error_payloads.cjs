@@ -26,7 +26,8 @@ assert.equal(diagnostics.filter(d => d.category === ts.DiagnosticCategory.Error)
 // remain typed, and cannot be accepted by the wire record API.
 fs.copyFileSync("Index.d.ets", "api.d.ts");
 fs.writeFileSync("consumer.ts", `
-import {ArkRecord, Color, Failure, Failure_RejectedData, Profile} from "./api";
+import {Color, Failure, Failure_RejectedData, Profile} from "./api";
+import {ArkRecord} from "./platform";
 declare const context: Profile;
 declare const code: Color;
 const data: Failure_RejectedData = {code, context};
@@ -46,14 +47,15 @@ const consumer = ts.createProgram([path.resolve("consumer.ts")], {...options, no
 const consumerErrors = ts.getPreEmitDiagnostics(consumer).filter(d => d.category === ts.DiagnosticCategory.Error);
 assert.deepEqual(consumerErrors.map(d => ts.flattenDiagnosticMessageText(d.messageText, "\n")), []);
 assert.equal(program.emit().emitSkipped, false);
-const ark = require("./out/Index.js");
+const {Failure} = require("./out/Index.js");
+const ark = require("./out/platform.js");
 const context = {scores: new Map([["attempts", 7n]]), avatar: new Uint8Array([1, 2]), code: {tag: "Blue"}};
 const payload = {code: {tag: "Red"}, context};
-const declared = new ark.Failure("failed", "Rejected", payload);
+const declared = new Failure("failed", "Rejected", payload);
 const wire = {tag: "Rejected", code: "Red", context: {...context, code: "Blue"}};
 const failureResult = () => new ark.ArkErrorResult({errorName: "Failure", message: "native failed", variant: "Rejected", data: wire});
 function checkDomain(error) {
-  assert(error instanceof ark.Failure, `${error.errorName}: ${error.message}`);
+  assert(error instanceof Failure, `${error.errorName}: ${error.message}`);
   assert.equal(error.variant, "Rejected");
   assert.deepEqual(error.data, payload);
   assert.equal(error.data.get, undefined);
@@ -123,7 +125,7 @@ const source = {
   assert.equal(declared.data.tag, undefined);
 
   // A fieldless variant in a payload error is still a tagged wire object.
-  callbackError = new ark.Failure("closed", "Closed", null);
+  callbackError = new Failure("closed", "Closed", null);
   expectedWire = {tag: "Closed"};
   streamError = expectedWire;
   const closed = api.echo(callbackError);

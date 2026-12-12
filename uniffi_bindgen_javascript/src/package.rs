@@ -1100,7 +1100,23 @@ wasmPlatformExports = ["PlatformStorage"]
             .unwrap(),
         )
         .unwrap();
-        let mut ci = ComponentInterface::from_webidl("namespace lifecycle { string version(); }; interface Service { string name(); [Async] string work(); }; interface View { string snapshot(); [Async] void close(); }; interface Client { [Async] constructor(); Service service(); Service conversation(string id); View view(); [Async] void close(); };", "lifecycle").unwrap();
+        let mut ci = ComponentInterface::from_webidl(
+            r#"
+            namespace lifecycle { string version(); };
+            dictionary Snapshot { u32 revision; string title; };
+            interface Service { string name(); [Async] string work(); };
+            interface View { string snapshot(); [Async] void close(); };
+            interface Client {
+                [Async] constructor();
+                Service service();
+                Service conversation(string id);
+                View view();
+                [Async] void close();
+            };
+            "#,
+            "lifecycle",
+        )
+        .unwrap();
         let mut streams = uniffi_meta::MetadataGroup {
             namespace: uniffi_meta::NamespaceMetadata {
                 crate_name: "lifecycle".into(),
@@ -1109,6 +1125,8 @@ wasmPlatformExports = ["PlatformStorage"]
             namespace_docstring: None,
             items: Default::default(),
         };
+        // A lifted record exposes invalid casts to the wire type ArkValue
+        // in both synchronous and asynchronous stream factories.
         for (name, is_async) in [("events", false), ("late_events", true)] {
             streams.add_item(
                 uniffi_meta::MethodMetadata {
@@ -1122,7 +1140,10 @@ wasmPlatformExports = ["PlatformStorage"]
                     rust_stream_item_is_result: false,
                     inputs: vec![],
                     return_type: Some(uniffi_meta::Type::Stream {
-                        item_type: Box::new(uniffi_meta::Type::UInt32),
+                        item_type: Box::new(uniffi_meta::Type::Record {
+                            module_path: "lifecycle".into(),
+                            name: "Snapshot".into(),
+                        }),
                         error_type: None,
                         is_send: false,
                     }),
@@ -1377,6 +1398,18 @@ await initialize(); const storage = new (getWasmExports().PlatformStorage)(); st
         for file in facade.ark_files() {
             std::fs::write(ark_root.join(file.path.replace(".ets", ".ts")), &file.bytes).unwrap();
         }
+        std::fs::write(
+            ark_root.join("consumer.ts"),
+            r#"
+import type { Client, Snapshot, UniFfiStream } from "./Index";
+declare const owner: Client;
+const events: UniFfiStream<Snapshot> = owner.events();
+const late: Promise<UniFfiStream<Snapshot>> = owner.lateEvents();
+// @ts-expect-error owner-only cleanup must not leak to callers
+owner.events().closeFromOwner();
+"#,
+        )
+        .unwrap();
         let compiler =
             std::env::var("UNIFFI_TEST_TYPESCRIPT_COMPILER").unwrap_or_else(|_| "tsc".into());
         let output = std::process::Command::new(compiler)
@@ -1392,6 +1425,7 @@ await initialize(); const storage = new (getWasmExports().PlatformStorage)(); st
                 "out",
                 "platform.ts",
                 "Index.ts",
+                "consumer.ts",
             ])
             .current_dir(&ark_root)
             .output()

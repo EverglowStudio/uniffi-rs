@@ -1641,7 +1641,14 @@ export interface ArkOutputSpec<T> {
   readonly release: (handle: ArkValue) => Promise<void> | void;
   readonly onClose?: () => Promise<void> | void;
 }
-class ArkOutputStream<T> implements UniFfiStream<T> {
+// Owners and sessions manage heterogeneous streams without reading their items.
+// Keep the lifted item type on the stream returned to the business caller.
+interface ArkStreamLifecycle {
+  cancel(): Promise<void>;
+  closeFromOwner(): Promise<void>;
+  detach(): void;
+}
+class ArkOutputStream<T> implements UniFfiStream<T>, ArkStreamLifecycle {
   private readonly session: BackendSession;
   private readonly spec: ArkOutputSpec<T>;
   private phase: "idle" | "starting" | "active" | "done" | "cancelled" | "closed" = "idle";
@@ -1665,7 +1672,7 @@ class ArkOutputStream<T> implements UniFfiStream<T> {
           finally { await this.spec.release(this.handle); }
         }
       } finally {
-        this.session.untrackOutputStream(this as UniFfiStream<ArkValue>);
+        this.session.untrackOutputStream(this);
         await this.spec.onClose?.();
       }
     });
@@ -1703,7 +1710,7 @@ class ArkOutputStream<T> implements UniFfiStream<T> {
         // Owner close interrupts the raw native pull. Factory, business-step
         // and cleanup failures are outside this cancellation boundary.
         const reason: UniffiError | null = __arkAsUniffiError(error);
-        if (!this.closed() || reason === null || reason.errorName !== "UniffiCancelled") throw error;
+        if (!this.closed() || reason === null || reason.errorName !== "UniffiCancelled") throw error as Error;
         await this.closePromise;
         return new ArkDoneStep();
       }
@@ -1750,7 +1757,7 @@ class ArkOutputStream<T> implements UniFfiStream<T> {
     this.closePromise.catch((): void => undefined);
     return this.closePromise;
   }
-  detach(): void { this.detached = true; this.phase = "cancelled"; this.session.untrackOutputStream(this as UniFfiStream<ArkValue>); }
+  detach(): void { this.detached = true; this.phase = "cancelled"; this.session.untrackOutputStream(this); }
 }
 // Session/owner records never contain wrappers. Only in-flight frames and
 // wrapper-keyed caches hold them strongly; ordinary references can be collected.
@@ -1766,7 +1773,7 @@ class ArkObjectState {
   closePromise: Promise<void> | null = null;
   owner: ArkObjectState | null = null;
   readonly children: Set<ArkObjectState> = new Set<ArkObjectState>();
-  readonly streams: Set<UniFfiStream<ArkValue>> = new Set<UniFfiStream<ArkValue>>();
+  readonly streams: Set<ArkStreamLifecycle> = new Set<ArkStreamLifecycle>();
   readonly idle: Set<() => void> = new Set<() => void>();
   constructor(session: BackendSession, handle: ArkValue, ownerTypeId: number, resource: boolean) {
     this.session = session; this.handle = handle; this.ownerTypeId = ownerTypeId; this.resource = resource;
@@ -1876,11 +1883,11 @@ function __closeObject(value: Object, cleanup: (session: BackendSession, handle:
   state.closePromise.catch((): void => undefined);
   return state.closePromise;
 }
-function __trackOwnedStream(value: Object, stream: UniFfiStream<ArkValue>): void { __objectState(value).streams.add(stream); }
-function __untrackOwnedStream(value: Object, stream: UniFfiStream<ArkValue>): void { __objectState(value).streams.delete(stream); }
+function __trackOwnedStream(value: Object, stream: ArkStreamLifecycle): void { __objectState(value).streams.add(stream); }
+function __untrackOwnedStream(value: Object, stream: ArkStreamLifecycle): void { __objectState(value).streams.delete(stream); }
 async function __closeObjectStreams(state: ArkObjectState): Promise<void> {
   const errors: Array<Error> = [];
-  const pending: Array<Promise<void>> = Array.from(state.streams).map((stream: UniFfiStream<ArkValue>): Promise<void> => (stream as ArkOutputStream<ArkValue>).closeFromOwner());
+  const pending: Array<Promise<void>> = Array.from(state.streams).map((stream: ArkStreamLifecycle): Promise<void> => stream.closeFromOwner());
   for (const child of Array.from(state.children)) pending.push(__closeObjectStreams(child));
   await Promise.all(pending.map((promise: Promise<void>): Promise<void> => promise.catch((error: Error): void => { errors.push(error); })));
   if (errors.length > 0) throw errors[0];
@@ -1960,7 +1967,7 @@ export class BackendSession {
   private readonly inputRegistry: ArkInputRegistry = new ArkInputRegistry();
   private readonly factories: Map<number, ArkObjectFactory> = new Map<number, ArkObjectFactory>();
   private readonly objects: Set<ArkObjectState> = new Set<ArkObjectState>();
-  private readonly streams: Array<UniFfiStream<ArkValue>> = [];
+  private readonly streams: Array<ArkStreamLifecycle> = [];
   private readonly frames: Array<ArkCallbackFrame> = [];
   private phase: "open" | "closing" | "closed" = "open";
   private detached: boolean = false;
@@ -2145,9 +2152,14 @@ export class BackendSession {
     const acknowledged: ArkValue = await this.invokeCleanupAsync(this.callControl.create + 3, __singleArgument(raw));
     if (acknowledged !== 1) throw new UniffiError("UniffiCleanupFailed", "stream cleanup failed");
   }
-  untrackOutputStream(stream: UniFfiStream<ArkValue>): void { const index: number = this.streams.indexOf(stream); if (index >= 0) this.streams.splice(index, 1); }
+  untrackOutputStream(stream: ArkStreamLifecycle): void { const index: number = this.streams.indexOf(stream); if (index >= 0) this.streams.splice(index, 1); }
   releaseOutputStream(handle: ArkValue): void { if (this.isDetached()) return; try { this.backend.releaseOutputStream(handle); } catch (_) {} }
-  createOutputStream<T>(spec: ArkOutputSpec<T>): UniFfiStream<T> { this.ensureOpen(); const stream: ArkOutputStream<T> = new ArkOutputStream<T>(this, spec); this.streams.push(stream as UniFfiStream<ArkValue>); return stream; }
+  createOutputStream<T>(spec: ArkOutputSpec<T>): ArkOutputStream<T> {
+    this.ensureOpen();
+    const stream = new ArkOutputStream<T>(this, spec);
+    this.streams.push(stream);
+    return stream;
+  }
   close(): Promise<void> {
     if (this.closePromise !== null) return this.closePromise;
     if (this.detached) return Promise.reject(__environmentDestroyed());
@@ -2202,8 +2214,7 @@ export class BackendSession {
     this.detached = true; this.phase = "closed"; this.currentGeneration += 1;
     for (const settle of Array.from(this.waiters)) settle();
     for (const resolve of Array.from(this.idleWaiters)) { this.idleWaiters.delete(resolve); resolve(); }
-    for (const stream of this.streams) { (stream as ArkOutputStream<ArkValue>).detach?.(); }
-    this.streams.splice(0);
+    for (const stream of this.streams.splice(0)) stream.detach();
     this.inputRegistry.detach();
     for (const state of Array.from(this.objects)) __releaseObjectState(state);
     this.objects.clear();
@@ -2732,10 +2743,10 @@ fn render_operation_helpers(
         let stream_type = render_type_name(model, item);
         let (on_close, stream_return) = if receiver_type_name.is_some() {
             out.push_str(&format!(
-                "  let __ownedStream: UniFfiStream<{stream_type}>;\n"
+                "  let __ownedStream: ArkOutputStream<{stream_type}>;\n"
             ));
-            ("{ __untrackOwnedStream(self, __ownedStream as UniFfiStream<ArkValue>); return __endFrame(); }".to_owned(),
-             "__ownedStream = session.createOutputStream(__outputSpec); __trackOwnedStream(self, __ownedStream as UniFfiStream<ArkValue>); return __ownedStream;".to_owned())
+            ("{ __untrackOwnedStream(self, __ownedStream); return __endFrame(); }".to_owned(),
+             "__ownedStream = session.createOutputStream(__outputSpec); __trackOwnedStream(self, __ownedStream); return __ownedStream;".to_owned())
         } else {
             (
                 "__endFrame()".to_owned(),

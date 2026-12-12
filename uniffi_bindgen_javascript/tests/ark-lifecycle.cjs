@@ -4,6 +4,12 @@ const business = require('./out/Index.js');
 const fixture = require('./fixture.json');
 const ids = fixture.operations;
 const streams = fixture.streams;
+function snapshotStep(revision) {
+  const record = new platform.ArkRecord();
+  record.set('revision', revision);
+  record.set('title', 'page-' + revision);
+  return new platform.ArkItemStep(record);
+}
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => { let resolve, reject; const promise = new Promise((done, fail) => { resolve = done; reject = fail; }); return {promise, resolve, reject}; };
 for (const name of ['BackendSession', 'Host', 'ObjectLease', 'CallbackRegistry', 'createNamespace', 'CallController']) {
@@ -24,7 +30,7 @@ const backend = {
   async invokeAsync(id, args) {
     if (id === fixture.callControl.create + 3) return new platform.ArkValueResult(1);
     if (id === streams.lateEvents.start) { await streamFactory.promise; return new platform.ArkValueResult(9001); }
-    if (id === streams.events.next || id === streams.lateEvents.next) return new platform.ArkValueResult(new platform.ArkItemStep(7));
+    if (id === streams.events.next || id === streams.lateEvents.next) return new platform.ArkValueResult(snapshotStep(7));
     if (id === streams.events.cancel || id === streams.lateEvents.cancel) { streamCancels.push(args[0]); return new platform.ArkValueResult(null); }
     if (id === fixture.construct) return new platform.ArkValueResult(next++);
     if (id === ids['Service.work']) {
@@ -70,7 +76,10 @@ const session = new platform.BackendSession(backend, undefined, {callControl:fix
   assert.ok(!releases.includes(siblingHandle));
   assert.equal(sibling.snapshot(), 'ok');
   const events = client.events(), siblingEvents = other.events();
-  assert.equal((await events.next()).kind, 'item'); const eventsHandle = next - 1;
+  const first = await events.next();
+  assert.equal(first.kind, 'item');
+  assert.deepEqual(first.value, { revision: 7, title: 'page-7' });
+  const eventsHandle = next - 1;
   assert.equal((await siblingEvents.next()).kind, 'item'); const siblingEventsHandle = next - 1;
   const late = assert.rejects(client.lateEvents(), {errorName:'UniffiObjectClosed'});
   gate = deferred();
@@ -128,7 +137,7 @@ const session = new platform.BackendSession(backend, undefined, {callControl:fix
         if(id===ids['Client.close']) { await native.promise; return new platform.ArkValueResult(null); }
         if(id===streams.events.next) {
           const count=(pulls.get(args[0])??0)+1; pulls.set(args[0],count);
-          return new platform.ArkValueResult(count===1 ? new platform.ArkItemStep(7) : await raw.promise);
+          return new platform.ArkValueResult(count===1 ? snapshotStep(7) : await raw.promise);
         }
         if(id===streams.events.cancel) { cancelled.push(args[0]); if(args[0]!==siblingHandle) await cleanup.promise; return new platform.ArkValueResult(null); }
         if(id===fixture.callControl.create+3) { if(args[0]!==siblingHandle) await ack.promise; return new platform.ArkValueResult(1); }
@@ -158,7 +167,7 @@ const session = new platform.BackendSession(backend, undefined, {callControl:fix
       assert.equal(settled,false,'owner close joins the raw pull'); assert.equal(released.length,0);
     }
     if(scenario.pullError) raw.reject(new platform.UniffiError(scenario.pullError,'pull failed'));
-    else raw.resolve(scenario.stepError ? new platform.ArkErrorStep(new platform.UniffiError(scenario.stepError,'stream failed')) : scenario.rawLast ? new platform.ArkItemStep(99) : new platform.ArkDoneStep());
+    else raw.resolve(scenario.stepError ? new platform.ArkErrorStep(new platform.UniffiError(scenario.stepError,'stream failed')) : scenario.rawLast ? snapshotStep(99) : new platform.ArkDoneStep());
     native.resolve(); await tick();
     if(!scenario.stage && !scenario.rawLast) assert.equal(settled,false,'raw completion is not cleanup ACK');
     if(scenario.cleanupError) cleanup.reject(new platform.UniffiError(scenario.cleanupError,'cleanup failed'));
@@ -213,6 +222,15 @@ const session = new platform.BackendSession(backend, undefined, {callControl:fix
     cleanup.resolve();await factory;await closing;
     assert.equal(probe.streams.length,0);assert.equal(probe.objects.size,0);
     await probe.close();
+  }
+  {
+    const probe = new platform.BackendSession(backend, undefined, {callControl:fixture.callControl});
+    const owner = await platform.createNamespace(probe).lifecycle.Client[fixture.constructor]();
+    const outputs = [owner.events(), owner.events()];
+    probe.environmentDestroyed();
+    for (const output of outputs) {
+      await assert.rejects(output.next(), {errorName:'UniffiEnvironmentDestroyed'});
+    }
   }
   console.log('generated Ark lifecycle regressions passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
