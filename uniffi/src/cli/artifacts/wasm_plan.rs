@@ -9,6 +9,7 @@ use super::*;
 use crate::cli::javascript::{host_feature_args, WASM_TARGET};
 use serde_json::{json, Value};
 use std::{fs, io};
+use uniffi_bindgen::GlobalConfig;
 use uniffi_bindgen_javascript::package::HostBuildSpec;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -154,6 +155,20 @@ fn snapshot_inputs(args: &BuildArgs, metadata: &Value) -> Result<InputSnapshot> 
     let mut inputs = Vec::new();
     for path in args.config.iter().chain(&args.library_path) {
         inputs.push((path.clone(), Some(fs::read(path)?)));
+    }
+    // Explicit crate roots take precedence over Cargo's manifest directories.
+    if let Some(config) = &args.config {
+        if let (_, Some(roots)) = GlobalConfig::from_file(config)? {
+            for (name, path) in roots.config_paths() {
+                if args
+                    .crate_name
+                    .as_deref()
+                    .is_none_or(|filter| filter == name)
+                {
+                    inputs.push((path.clone(), read_optional(&path)?));
+                }
+            }
+        }
     }
     for dependency in metadata["packages"]
         .as_array()

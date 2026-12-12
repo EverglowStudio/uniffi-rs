@@ -116,7 +116,7 @@ fn write_component_bindings(
             modulemap,
         } = generate_bindings_with_stream_runtime(config, ci, include_stream_runtime)?;
 
-        let source_file = out_dir.join(format!("{}.swift", config.module_name()));
+        let source_file = out_dir.join(config.swift_filename());
         fs::write(&source_file, library)?;
 
         let header_file = out_dir.join(config.header_filename());
@@ -210,12 +210,18 @@ pub fn generate_swift_bindings(options: SwiftBindingsOptions) -> Result<()> {
         ci.derive_ffi_funcs()?;
     }
 
+    let source_basename = loader.source_basename(&options.source);
+    let modulemap_filename = options
+        .modulemap_filename
+        .unwrap_or_else(|| format!("{source_basename}.modulemap"));
+    if options.generate_modulemap {
+        validate_output_filename(&modulemap_filename)?;
+    }
+
     let stream_runtime_emitter = stream_runtime_emitter_index(&components, None);
     for (component_index, Component { ci, config }) in components.iter().enumerate() {
         if options.generate_swift_sources {
-            let source_file = options
-                .out_dir
-                .join(format!("{}.swift", config.module_name()));
+            let source_file = options.out_dir.join(config.swift_filename());
             fs::write(
                 &source_file,
                 generate_swift_with_stream_runtime(
@@ -232,17 +238,10 @@ pub fn generate_swift_bindings(options: SwiftBindingsOptions) -> Result<()> {
         }
     }
 
-    // Derive the default module_name/modulemap_filename from the source filename.
-    let source_basename = loader.source_basename(&options.source);
-
-    let module_name = options
-        .module_name
-        .unwrap_or_else(|| source_basename.to_string());
-    let modulemap_filename = options
-        .modulemap_filename
-        .unwrap_or_else(|| format!("{source_basename}.modulemap"));
-
     if options.generate_modulemap {
+        let module_name = options
+            .module_name
+            .unwrap_or_else(|| source_basename.to_string());
         let mut header_filenames: Vec<_> = components
             .iter()
             .map(|Component { config, .. }| config.header_filename())
@@ -258,6 +257,13 @@ pub fn generate_swift_bindings(options: SwiftBindingsOptions) -> Result<()> {
         fs::write(modulemap_path, modulemap_source)?;
     }
 
+    Ok(())
+}
+
+fn validate_output_filename(name: &str) -> Result<()> {
+    if Utf8Path::new(name).file_name() != Some(name) || name.contains(['\\', '\0']) {
+        bail!("Swift output filename must be a single normal path component: {name:?}");
+    }
     Ok(())
 }
 
@@ -283,6 +289,10 @@ fn parse_config(ci: &ComponentInterface, root_toml: toml::Value) -> Result<Confi
     config
         .module_name
         .get_or_insert_with(|| ci.namespace().into());
+    // Resolve and check every component before either Swift writer starts.
+    validate_output_filename(&config.swift_filename())?;
+    validate_output_filename(&config.header_filename())?;
+    validate_output_filename(&config.modulemap_filename())?;
     Ok(config)
 }
 

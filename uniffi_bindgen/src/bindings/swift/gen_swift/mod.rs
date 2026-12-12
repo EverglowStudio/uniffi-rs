@@ -261,6 +261,10 @@ impl Config {
             .clone()
     }
 
+    pub(super) fn swift_filename(&self) -> String {
+        format!("{}.swift", self.module_name())
+    }
+
     /// The name of the lower-level C module containing the FFI declarations.
     pub fn ffi_module_name(&self) -> String {
         match self.ffi_module_name.as_ref() {

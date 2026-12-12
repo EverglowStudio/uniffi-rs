@@ -314,6 +314,10 @@ fn preview_and_build_share_the_resolved_wasm_host() {
     );
 
     let previous = fs::read(&artifact).unwrap();
+    // A fresh publication could contain byte-identical Wasm, but would
+    // replace the entire managed directory and lose this file.
+    let previous_generation = public.join("previous-generation");
+    fs::write(&previous_generation, b"keep").unwrap();
     let mut reuse = wasm(root, "build");
     reuse.arg("--library-path").arg(&native);
     let (child, next) = checkpoint(&mut reuse);
@@ -338,6 +342,37 @@ fn preview_and_build_share_the_resolved_wasm_host() {
         .unwrap()
         .iter()
         .any(|p| p["name"] == "plan-extra"));
+
+    // The global config resolves crate roots relative to its own directory,
+    // independently of the core's manifest and the CLI working directory.
+    let redirected = root.join("redirected/uniffi.toml");
+    fs::create_dir(redirected.parent().unwrap()).unwrap();
+    fs::write(
+        root.join("config.toml"),
+        "[crate-roots]\nplan_ffi = 'redirected'\n",
+    )
+    .unwrap();
+    fs::write(
+        &redirected,
+        "[bindings.javascript]\nwasmPlatformExports = ['from_platform']\n",
+    )
+    .unwrap();
+    let (child, bytes) = checkpoint(wasm(root, "build").arg("--library-path").arg(&native));
+    let redirected_plan: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        redirected_plan["wasm_platform_exports"],
+        json!(["from_platform"])
+    );
+    fs::write(&redirected, "[bindings.javascript]\n").unwrap();
+    let rejected = resume(child);
+    assert!(!rejected.status.success());
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        stderr.contains("plan input changed") && stderr.contains(redirected.to_str().unwrap()),
+        "{stderr}"
+    );
+    assert_eq!(previous, fs::read(&artifact).unwrap());
+    assert_eq!(fs::read(&previous_generation).unwrap(), b"keep");
 
     let mut with_extra = wasm(root, "build");
     with_extra
@@ -454,6 +489,45 @@ fn apple_staticlib_links_with_the_configured_swift_module() {
             .unwrap(),
     );
     success(Command::new(root.join("consumer")).output().unwrap());
+
+    let config = root.join("config.toml");
+    let original = fs::read(&config).unwrap();
+    let previous = fs::read(output.join("Planned.swift")).unwrap();
+    let outside =
+        ["existing.swift", "existing.h", "existing.modulemap"].map(|name| root.join(name));
+    for file in &outside {
+        fs::write(file, b"untouched").unwrap();
+    }
+    for settings in [
+        "module_name = 'Planned'\nffi_module_filename = '../../../existing'",
+        "module_name = '../../../existing'\nffi_module_filename = 'Safe'",
+        "module_name = 'Planned'\nffi_module_name = '../../../existing'",
+        &format!(
+            "ffi_module_filename = '{}'",
+            root.join("existing").display()
+        ),
+    ] {
+        fs::write(
+            &config,
+            format!("[crates.plan_ffi.bindings.swift]\n{settings}\n"),
+        )
+        .unwrap();
+        let rejected = build.output().unwrap();
+        for file in &outside {
+            assert!(
+                fs::read(file).unwrap() == b"untouched",
+                "{}",
+                file.display()
+            );
+        }
+        assert!(!rejected.status.success(), "{settings}");
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(stderr.contains("Swift output filename"), "{stderr}");
+        assert_eq!(previous, fs::read(output.join("Planned.swift")).unwrap());
+        assert!(output.join("PlannedFFI.h").is_file());
+        assert!(output.join("PlannedFFI.modulemap").is_file());
+    }
+    fs::write(config, original).unwrap();
 
     let rejected = build
         .args(["--apple-target", "aarch64-apple-ios"])

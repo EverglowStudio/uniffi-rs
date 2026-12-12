@@ -15,6 +15,16 @@ pub struct CrateRootsLayer {
     roots: HashMap<String, Utf8PathBuf>,
 }
 
+impl CrateRootsLayer {
+    /// Enumerate the config paths selected by explicit crate roots, including
+    /// paths whose files do not exist yet.
+    pub fn config_paths(&self) -> impl Iterator<Item = (&str, Utf8PathBuf)> {
+        self.roots
+            .keys()
+            .filter_map(|name| self.get_config_path(name).map(|path| (name.as_str(), path)))
+    }
+}
+
 impl BindgenPathsLayer for CrateRootsLayer {
     fn get_crate_root(&self, crate_name: &str) -> Option<Utf8PathBuf> {
         self.roots.get(crate_name).cloned()
