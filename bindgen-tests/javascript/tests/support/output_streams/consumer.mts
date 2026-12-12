@@ -1,7 +1,8 @@
-import { ready, output_streams_probe as api } from "./browser/index.js";
+import { output_streams_probe as api } from "./browser/index.js";
+import { initialize, session, releaseReference } from "./browser/platform.js";
 import type { UniFfiStream } from "./shared/uniffi_runtime.js";
 import type { ProbeSnapshot } from "./components/output_streams_probe/index.js";
-await ready;
+await initialize();
 
 function check(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -106,7 +107,7 @@ const owner = api.StreamOwner.new("object-break");
 const owned: UniFfiStream<number> = owner.values(3);
 for await (const value of owned) {
   check(value === 0, "object first item");
-  owner.dispose();
+  releaseReference(owner);
   break; // for-await calls and awaits return().
 }
 const broken = api.probeSnapshot("object-break");
@@ -119,6 +120,17 @@ const asyncStream: UniFfiStream<number> = await asyncOwner.pending();
 check(api.probeSnapshot("async-object").streamNextPolls === 0n, "async factory does not pull");
 await asyncStream.cancel();
 await asyncStream.cancel();
-asyncOwner.dispose();
+releaseReference(asyncOwner);
 check(api.probeSnapshot("async-object").objectDrops === 1n, "async owner released");
+
+// Close the initialized session directly. The module-level close awaits
+// initialization first, which would hide a one-microtask factory race.
+check(session, "initialized session");
+const starting = api.pendingStream("first-pull-close");
+const reading = starting.next().then(
+  () => { throw new Error("pull survived session close"); },
+  error => { check(error instanceof api.UniffiError && error.errorName === "UniffiCancelled", "first pull cancelled"); },
+);
+await Promise.all([reading, session.close()]);
+check((await starting.next()).done, "session cleanup is terminal");
 console.log("OUTPUT_STREAMS_WASM_OK");
