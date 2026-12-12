@@ -5,7 +5,7 @@
 use syn::{ext::IdentExt, spanned::Spanned, FnArg, Ident, ItemFn, Pat};
 
 use crate::{
-    attrs::{DefaultMap, FunctionAttributes},
+    attrs::{CallableAttributes, DefaultMap},
     paths::LookupCache,
     ErrorKind::*,
     Ir, RPath, Result, Visibility,
@@ -13,7 +13,7 @@ use crate::{
 
 #[derive(Clone)]
 pub struct Function {
-    pub attrs: FunctionAttributes,
+    pub attrs: CallableAttributes,
     pub is_async: bool,
     pub ident: Ident,
     pub vis: Visibility,
@@ -34,7 +34,7 @@ pub struct ReturnType {
 }
 
 impl Function {
-    pub fn parse(attrs: FunctionAttributes, f: ItemFn) -> syn::Result<Self> {
+    pub fn parse(attrs: CallableAttributes, f: ItemFn) -> syn::Result<Self> {
         let return_type = ReturnType::from_signature(&f.sig)?;
         Ok(Self {
             attrs,

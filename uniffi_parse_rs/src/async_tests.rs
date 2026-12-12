@@ -253,7 +253,7 @@ fn unsupported_returns_generics_and_records_have_source_diagnostics() {
         "pub fn bad() -> Vec<LocalBoxFuture<'static, u32>> { todo!() }",
     ] {
         let f = syn::parse_str(source).unwrap();
-        let err = Function::parse(attrs::FunctionAttributes::default(), f)
+        let err = Function::parse(attrs::CallableAttributes::default(), f)
             .err()
             .expect(source);
         assert!(err.span().start().column > 0, "{source}");
@@ -381,17 +381,17 @@ fn functions_methods_and_traits_reject_noncanonical_stream_arguments() {
     ] {
         let ty: syn::Type = syn::parse_str(source).unwrap();
         let function = Function::parse(
-            attrs::FunctionAttributes::default(),
+            attrs::CallableAttributes::default(),
             syn::parse_quote!(pub fn bad(input: #ty) {}),
         )
         .unwrap();
         let method = crate::Method::parse(
-            attrs::MethodAttributes::default(),
+            attrs::CallableAttributes::default(),
             syn::parse_quote!(pub fn bad(&self, input: #ty) {}),
         )
         .unwrap();
         let trait_method = crate::traits::TraitMethod::parse(
-            attrs::MethodAttributes::default(),
+            attrs::CallableAttributes::default(),
             syn::parse_quote!(fn bad(&self, input: #ty);),
         )
         .unwrap();
@@ -628,7 +628,7 @@ fn async_fn_returning_future_reports_the_return_span() {
         let function: syn::ItemFn = syn::parse_str(source).unwrap();
         let syn::ReturnType::Type(_, ty) = &function.sig.output else { unreachable!() };
         let return_start = ty.span().start();
-        let err = Function::parse(attrs::FunctionAttributes::default(), function).err().expect(source);
+        let err = Function::parse(attrs::CallableAttributes::default(), function).err().expect(source);
         assert_eq!(err.to_string(), "nested Future returns are not supported; await the inner future in Rust");
         assert_eq!(err.span().start(), return_start, "{source}");
     }
@@ -791,7 +791,7 @@ fn rust_only_free_and_inherent_declarations_keep_explicit_send_sync() {
     }
     assert!(
         Function::parse(
-            attrs::FunctionAttributes::default(),
+            attrs::CallableAttributes::default(),
             syn::parse_quote!(
                 pub fn run(
                 ) -> impl Future<Output = impl Stream<Item = u32> + Send + Sync> + Send + Sync

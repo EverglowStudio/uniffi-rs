@@ -7,7 +7,7 @@ use syn::{ext::IdentExt, spanned::Spanned, FnArg, Ident, ImplItemFn, Receiver};
 use uniffi_meta::ObjectImpl;
 
 use crate::{
-    attrs::{ConstructorAttributes, MethodAttributes, ObjectAttributes},
+    attrs::{CallableAttributes, ObjectAttributes},
     paths::LookupCache,
     Argument, Error,
     ErrorKind::*,
@@ -23,7 +23,7 @@ pub struct Object {
 
 #[derive(Clone)]
 pub struct Constructor {
-    pub attrs: ConstructorAttributes,
+    pub attrs: CallableAttributes,
     pub is_async: bool,
     pub ident: Ident,
     pub args: Vec<Argument>,
@@ -32,7 +32,7 @@ pub struct Constructor {
 
 #[derive(Clone)]
 pub struct Method {
-    pub attrs: MethodAttributes,
+    pub attrs: CallableAttributes,
     pub is_async: bool,
     pub ident: Ident,
     pub self_arg: SelfArg,
@@ -77,7 +77,7 @@ impl Object {
 }
 
 impl Constructor {
-    pub fn parse(attrs: ConstructorAttributes, f: ImplItemFn) -> syn::Result<Self> {
+    pub fn parse(attrs: CallableAttributes, f: ImplItemFn) -> syn::Result<Self> {
         let return_type = ReturnType::from_signature(&f.sig)?;
         Ok(Self {
             attrs,
@@ -149,7 +149,7 @@ impl Constructor {
 }
 
 impl Method {
-    pub fn parse(attrs: MethodAttributes, f: ImplItemFn) -> syn::Result<Self> {
+    pub fn parse(attrs: CallableAttributes, f: ImplItemFn) -> syn::Result<Self> {
         let return_type = ReturnType::from_signature(&f.sig)?;
         let mut inputs = f.sig.inputs.into_iter();
         let self_arg = SelfArg::parse(inputs.next(), f.sig.ident.span())?;

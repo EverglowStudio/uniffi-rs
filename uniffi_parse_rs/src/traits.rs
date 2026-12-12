@@ -6,7 +6,7 @@ use syn::{ext::IdentExt, Ident, ItemTrait, TraitItem, TraitItemFn};
 use uniffi_meta::{CallbackInterfaceMetadata, ObjectMetadata};
 
 use crate::{
-    attrs::{MethodAttributes, TraitAttributes, TraitExportType},
+    attrs::{CallableAttributes, TraitAttributes, TraitExportType},
     paths::LookupCache,
     Argument, CompileEnv, Ir, RPath, Result, ReturnType, SelfArg, Visibility,
 };
@@ -20,7 +20,7 @@ pub struct Trait {
 
 #[derive(Clone)]
 pub struct TraitMethod {
-    pub attrs: MethodAttributes,
+    pub attrs: CallableAttributes,
     pub is_async: bool,
     pub ident: Ident,
     pub self_arg: SelfArg,
@@ -38,7 +38,14 @@ impl Trait {
         let mut methods = vec![];
         for item in tr.items {
             if let TraitItem::Fn(f) = item {
-                if let Some(method_attrs) = MethodAttributes::parse(env, &f.attrs)? {
+                if let Some(method_attrs) = CallableAttributes::parse_member(env, &f.attrs, &f.sig)?
+                {
+                    if method_attrs.constructor {
+                        return Err(syn::Error::new(
+                            f.sig.ident.span(),
+                            "exported traits can not have constructors",
+                        ));
+                    }
                     if foreign {
                         uniffi_meta::async_signature::validate_foreign_async_bounds(
                             &f.sig,
@@ -121,17 +128,22 @@ impl Trait {
             }
         };
         for (i, m) in self.methods.iter().enumerate() {
-            items.push(
-                m.to_trait_method_metadata(ir, cache, &module_path, &names.name, &self_ty, i)?
-                    .into(),
-            );
+            let meta =
+                m.to_trait_method_metadata(ir, cache, &module_path, &names.name, &self_ty, i)?;
+            items.extend(m.attrs.callback_metadata(
+                &module_path,
+                uniffi_meta::CallbackOperationKind::CallbackMethod,
+                Some(&meta.trait_name),
+                &meta.name,
+            ));
+            items.push(meta.into());
         }
         Ok(items)
     }
 }
 
 impl TraitMethod {
-    pub fn parse(attrs: MethodAttributes, f: TraitItemFn) -> syn::Result<Self> {
+    pub fn parse(attrs: CallableAttributes, f: TraitItemFn) -> syn::Result<Self> {
         let return_type = ReturnType::from_signature(&f.sig)?;
         let mut inputs = f.sig.inputs.into_iter();
         let self_arg = SelfArg::parse(inputs.next(), f.sig.ident.span())?;

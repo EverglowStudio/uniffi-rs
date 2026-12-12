@@ -5,7 +5,7 @@
 use syn::{spanned::Spanned, ImplItem, ItemImpl};
 
 use crate::{
-    attrs::{ConstructorAttributes, ImplAttributes, MethodAttributes},
+    attrs::{CallableAttributes, ImplAttributes},
     paths::LookupCache,
     CompileEnv, Constructor, Error,
     ErrorKind::*,
@@ -26,13 +26,17 @@ impl Impl {
         let mut methods = vec![];
         for item in imp.items {
             if let ImplItem::Fn(f) = item {
-                if let Some(fn_attrs) = ConstructorAttributes::parse(env, &f.attrs)? {
+                let Some(fn_attrs) = CallableAttributes::parse_member(env, &f.attrs, &f.sig)?
+                else {
+                    continue;
+                };
+                if fn_attrs.constructor {
                     let constructor = Constructor::parse(fn_attrs, f)?;
                     if attrs.local && !constructor.is_async {
                         return Err(syn::Error::new(constructor.ident.span(), "local constructors must be async and return Arc<LocalObject<Self>> from an explicit owner"));
                     }
                     constructors.push(constructor);
-                } else if let Some(fn_attrs) = MethodAttributes::parse(env, &f.attrs)? {
+                } else {
                     let mut method = Method::parse(fn_attrs, f)?;
                     if attrs.local {
                         method.self_arg.validate_local()?;
@@ -99,16 +103,24 @@ impl Impl {
                     &c.return_type.signature.output,
                 )?;
             }
-            items.push(
-                c.to_constructor_metadata(ir, cache, module_path, &self_name, &self_ty)?
-                    .into(),
-            );
+            let meta = c.to_constructor_metadata(ir, cache, module_path, &self_name, &self_ty)?;
+            items.extend(c.attrs.callback_metadata(
+                module_path,
+                uniffi_meta::CallbackOperationKind::Constructor,
+                Some(&meta.self_name),
+                &meta.name,
+            ));
+            items.push(meta.into());
         }
         for m in self.methods.iter() {
-            items.push(
-                m.to_method_metadata(ir, cache, module_path, &self_name, &self_ty)?
-                    .into(),
-            );
+            let meta = m.to_method_metadata(ir, cache, module_path, &self_name, &self_ty)?;
+            items.extend(m.attrs.callback_metadata(
+                module_path,
+                uniffi_meta::CallbackOperationKind::Method,
+                Some(&meta.self_name),
+                &meta.name,
+            ));
+            items.push(meta.into());
         }
         Ok(items)
     }

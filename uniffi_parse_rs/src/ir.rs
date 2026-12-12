@@ -11,7 +11,7 @@ use uniffi_meta::MetadataGroup;
 
 use crate::{
     attrs::{
-        EnumAttributes, FunctionAttributes, ImplAttributes, ObjectAttributes, RecordAttributes,
+        CallableAttributes, EnumAttributes, ImplAttributes, ObjectAttributes, RecordAttributes,
         TraitAttributes,
     },
     macros::maybe_resolve_macro,
@@ -224,9 +224,9 @@ impl Ir {
         Ok(match item {
             syn::Item::Fn(func) => {
                 if let Some(attrs) =
-                    FunctionAttributes::parse(self, cache, module_path, env, &func.attrs)?
+                    CallableAttributes::parse_function(self, cache, module_path, env, &func)?
                 {
-                    Some(Item::Fn(Box::new(Function::parse(attrs, func.clone())?)))
+                    Some(Item::Fn(Box::new(Function::parse(attrs, func)?)))
                 } else {
                     None
                 }

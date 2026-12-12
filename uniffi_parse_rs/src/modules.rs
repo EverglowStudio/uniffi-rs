@@ -107,17 +107,20 @@ impl Module {
         syn_items: Vec<syn::Item>,
         env: &CompileEnv,
     ) -> Result<()> {
-        // Ignore errors in `extract_docstring`, maybe the module is using a macro or something to
-        // generate the docstring.  This is only needed for modules, since we parse every all
-        // of them unlike types which are only parsed if they have a UniFFI derive.
-        for a in attrs.iter().filter(|a| a.path().is_ident("doc")) {
-            extract_docstring(&mut self.docstring, &a.meta);
+        let Some(metas) = env
+            .parse_attrs(&attrs)
+            .map_err(|e| Error::new_syn(self.source, e))?
+        else {
+            return Ok(());
+        };
+        for meta in metas {
+            extract_docstring(&mut self.docstring, &meta);
         }
         for item in syn_items {
             match item {
                 syn::Item::Mod(submod)
                     if env
-                        .should_parse_module(&submod.attrs)
+                        .should_parse_item(&submod.attrs)
                         .map_err(|e| Error::new_syn(self.source, e))? =>
                 {
                     let ident = submod.ident.clone();
@@ -153,7 +156,7 @@ impl Module {
                     }
                 }
                 item => {
-                    self.parse_non_module_item(item)
+                    self.parse_non_module_item(item, env)
                         .map_err(|e| Error::new_syn(self.source, e))?;
                 }
             }
@@ -176,7 +179,21 @@ impl Module {
         unparsed
     }
 
-    fn parse_non_module_item(&mut self, item: syn::Item) -> syn::Result<()> {
+    fn parse_non_module_item(&mut self, item: syn::Item, env: &CompileEnv) -> syn::Result<()> {
+        // These items participate in name resolution even without a UniFFI attribute.
+        // Exclude inactive definitions before they can shadow an active type or import.
+        let attrs: &[syn::Attribute] = match &item {
+            syn::Item::Struct(i) => &i.attrs,
+            syn::Item::Enum(i) => &i.attrs,
+            syn::Item::Impl(i) => &i.attrs,
+            syn::Item::Macro(i) => &i.attrs,
+            syn::Item::Type(i) => &i.attrs,
+            syn::Item::Use(i) => &i.attrs,
+            _ => &[],
+        };
+        if !env.should_parse_item(attrs)? {
+            return Ok(());
+        }
         match item {
             syn::Item::Fn(_)
             | syn::Item::Struct(_)
@@ -218,10 +235,14 @@ impl Module {
         for item in self.items.iter() {
             match item {
                 Item::Fn(f) => {
-                    metadata.items.insert(
-                        f.fn_metadata(ir, cache, module_path.append_child(item))?
-                            .into(),
-                    );
+                    let meta = f.fn_metadata(ir, cache, module_path.append_child(item))?;
+                    metadata.items.extend(f.attrs.callback_metadata(
+                        module_path,
+                        uniffi_meta::CallbackOperationKind::Function,
+                        None,
+                        &meta.name,
+                    ));
+                    metadata.items.insert(meta.into());
                 }
                 Item::Record(rec) => {
                     let meta = rec.record_metadata(ir, cache, module_path.append_child(item))?;

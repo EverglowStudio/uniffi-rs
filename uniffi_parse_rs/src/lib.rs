@@ -60,22 +60,24 @@ pub type MetadataGroupMap = HashMap<String, MetadataGroup>;
 /// All failable methods return `anyhow::Result`
 /// to integrate better with the rest of the UniFFI.
 pub struct Parser {
-    target: Triple,
+    env: CompileEnv,
     ir: Ir,
 }
 
 impl Parser {
     pub fn new(target: &str) -> anyhow::Result<Self> {
         Ok(Self {
-            target: Triple::from_str(target)
-                .map_err(|_| anyhow::anyhow!("Invalid target triple"))?,
+            env: CompileEnv::new(
+                Triple::from_str(target).map_err(|_| anyhow::anyhow!("Invalid target triple"))?,
+                vec![],
+            ),
             ir: Ir::default(),
         })
     }
 
     pub fn new_for_host_target() -> Self {
         Self {
-            target: Triple::host(),
+            env: CompileEnv::new(Triple::host(), vec![]),
             ir: Ir::default(),
         }
     }
@@ -86,7 +88,7 @@ impl Parser {
         path: &Utf8Path,
         features: Vec<String>,
     ) -> anyhow::Result<&Module> {
-        let compile_env = CompileEnv::new(self.target.clone(), features);
+        let compile_env = self.env.with_features(features);
         self.ir
             .add_crate_root(name, path, compile_env)
             .map_err(|e| anyhow::anyhow!("{e}"))
