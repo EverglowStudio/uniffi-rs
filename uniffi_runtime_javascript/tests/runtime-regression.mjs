@@ -550,6 +550,60 @@ assert.throws(() => new BackendSession({},new Host(),{callControl:{create:8,canc
   assert.equal(events.some(e=>e[0]==="create"),false);
   await session.close();
 }
+// First pull must enter the synchronous factory before the same turn can
+// close the session. Native cancellation/release still join delayed startup.
+for (const reentrant of [false, true]) {
+  const events = [], startup = deferred(), cleanup = deferred();
+  let closing;
+  const session = makeSession({
+    invokeSync() {
+      events.push("entered");
+      if (reentrant) closing = session.close();
+      return 73;
+    },
+    close() { events.push("closed"); },
+  });
+  const stream = session.createOutputStream({
+    async start() { const handle = session.invokeSync(4); await startup.promise; return handle; },
+    next() { throw Error("pull after close"); },
+    cancel(handle) { events.push(["cancel", handle]); return cleanup.promise; },
+    release(handle) { events.push(["release", handle]); },
+  });
+  assert.deepEqual(events, []);
+  const reading = assert.rejects(stream.next(), {errorName: "UniffiCancelled"});
+  const concurrent = assert.rejects(stream.next(), {errorName: "UniffiStreamConcurrentNext"});
+  if (!reentrant) closing = session.close();
+  assert.deepEqual(events, ["entered"]);
+  await concurrent;
+  await assertPending(closing, "close must join the factory");
+  startup.resolve();
+  await assertPending(closing, "close must join native cleanup");
+  assert.deepEqual(events, ["entered", ["cancel", 73]]);
+  cleanup.resolve();
+  await Promise.all([reading, closing]);
+  assert.deepEqual(events, ["entered", ["cancel", 73], ["release", 73], "closed"]);
+  assert.equal(session.outputStreams.size, 0);
+}
+{
+  const session = makeSession({close() {}});
+  const stream = session.createOutputStream({
+    start() { throw Error("unpulled stream started"); },
+  });
+  await session.close();
+  assert.deepEqual(await stream.next(), {done: true, value: undefined});
+}
+{
+  const session = makeSession({close() {}});
+  const stream = session.createOutputStream({
+    start() { return 74; },
+    cancel() { throw Error("first-pull cleanup failed"); },
+  });
+  await Promise.all([
+    assert.rejects(stream.next(), /first-pull cleanup failed/),
+    assert.rejects(session.close(), /first-pull cleanup failed/),
+  ]);
+  assert.equal(session.outputStreams.size, 0);
+}
 {
   const factory=deferred();let pulls=0,cancels=0;
   const {session,events}=controlled(async(id,args)=>{

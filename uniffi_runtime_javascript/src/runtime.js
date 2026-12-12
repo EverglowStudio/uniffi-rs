@@ -1136,13 +1136,18 @@ export class BackendSession {
     const ensureStarted = () => {
       if (startPromise) return startPromise;
       phase = "starting";
-      startPromise = Promise.resolve().then(() => typeof options.start === "function" ? options.start() : options.handle).then((value) => {
+      // Publish before the factory can reenter close(). Enter the factory in
+      // this turn so teardown cannot invalidate a queued first pull.
+      let resolve, reject;
+      startPromise = new Promise((yes, no) => { resolve = yes; reject = no; }).then((value) => {
         if (detached) throw environmentDestroyedError();
         handle = value;
         if (phase === "starting") phase = "active";
         return handle;
       });
       startPromise.catch(() => {});
+      try { resolve(typeof options.start === "function" ? options.start() : options.handle); }
+      catch (error) { reject(error); }
       return startPromise;
     };
     const close = (terminalPhase) => {
