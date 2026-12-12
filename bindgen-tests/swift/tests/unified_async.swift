@@ -644,11 +644,23 @@ func echoLifetime(_ factory: @Sendable (SwiftValues) async throws -> UniFfiStrea
 }
 
 func testRustTraitWrapper() async throws {
+    let owner = UnifiedRustHost()
+    let pending = try owner.values(count: 2)
+    var iterator = pending.makeAsyncIterator()
+    equal(try await iterator.next(), 0)
+    try await owner.close()
+    equal(try await iterator.next(), nil)
+    do {
+        _ = try owner.values(count: 1)
+        preconditionFailure("closed Rust trait implementation admitted a stream")
+    } catch {}
+
     let host = unifiedRustHost()
     precondition(host is UnifiedHostImpl, "expected the generated Rust trait proxy")
     equal(try await host.value(value: 31), 31)
     equal(try await host.boxed(value: 32), 32)
-    equal(try await drain(host.values(count: 4)), [0, 1, 2, 3])
+    let values = try host.values(count: 4)
+    equal(try await drain(values), [0, 1, 2, 3])
     equal(try await drain(try await host.produce(count: 3)), [0, 1, 2])
     do {
         _ = try await host.produce(count: 99)
@@ -657,7 +669,7 @@ func testRustTraitWrapper() async throws {
     let consumed = SourceProbe()
     equal(try await host.consume(source: SwiftValues(count: 4, probe: consumed)), 6)
     equal(consumed.counts.read().dropped, 1)
-    try await echoLifetime { host.echo(source: $0) }
+    try await echoLifetime { try host.echo(source: $0) }
     try await echoLifetime { try await host.echoAsync(source: $0) }
     print("PASS Rust-returned trait proxy Future/boxed/stream/factory/input and sync/async echo")
 }
@@ -959,6 +971,37 @@ func testObservationFailures() async throws {
     print("PASS committed item error, typed business close failure and shared stream cleanup failure")
 }
 
+func testObservationNextBeforeClose() async throws {
+    let open = UnifiedGate()
+    open.open()
+    for failCleanup in [false, true] {
+        let owner = UnifiedLifecycle(tracker: UnifiedTracker(), cleanup: open, fail: false)
+        let tracker = UnifiedTracker()
+        let stream = try owner.observePending(
+            tracker: tracker, body: open, cleanup: open, failCleanup: failCleanup)
+        var iterator = stream.makeAsyncIterator()
+        do {
+            _ = try await iterator.next()
+            preconditionFailure("terminal observation returned a value or EOF")
+        } catch UnifiedError.Item {
+            precondition(!failCleanup, "item error hid failed cleanup")
+            try await stream.close()
+            _ = try await owner.close()
+        } catch {
+            precondition(failCleanup && !(error is CancellationError) && !(error is UnifiedError))
+            let failure = error.localizedDescription
+            for _ in 0..<2 {
+                do { try await stream.close(); preconditionFailure("stream lost terminal cleanup failure") }
+                catch { equal(error.localizedDescription, failure) }
+                do { _ = try await owner.close(); preconditionFailure("owner lost terminal cleanup failure") }
+                catch { equal(error.localizedDescription, failure) }
+            }
+        }
+        counts(tracker, 1, 1, 1, 1)
+    }
+    print("PASS terminal next shares cleanup failure with stream and owner close, but keeps item errors separate")
+}
+
 func testResourceLifecycle() async throws {
     let tracker = UnifiedTracker()
     let cleanup = UnifiedGate()
@@ -1067,6 +1110,7 @@ Task.detached {
         try await testObservationClose()
         try await testObservationFactories()
         try await testObservationFailures()
+        try await testObservationNextBeforeClose()
         try await testFutures()
         try await testDefaultRuntime()
         try await testTokioFutures()
@@ -1084,7 +1128,7 @@ Task.detached {
         try await testLocalCancellation()
         equal(uniffiInputStreamHandleCountUniffiBindgenTests(), 0)
         equal(uniffiForeignFutureHandleCountUniffiBindgenTests(), 0)
-        print("S04 Swift shared fixture: 19 groups passed")
+        print("S04 Swift shared fixture: 20 groups passed")
     } catch {
         preconditionFailure("S04 Swift shared fixture failed: \(error)")
     }

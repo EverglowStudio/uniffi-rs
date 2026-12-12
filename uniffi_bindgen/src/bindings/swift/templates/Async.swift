@@ -339,12 +339,14 @@ fileprivate enum UniFfiStreamNextExecution {
     case rustSubscription
 }
 
-// Allocated only if close finds a native next in flight. Reuse the state lock;
-// the close Task owns this waiter without retaining a state being deinitialized.
+// Allocated only for an in-flight close or failed terminal cleanup. The close
+// task can join next and read its failure without retaining a deinitializing state.
 fileprivate final class UniFfiRustNextCloseWaiter: @unchecked Sendable {
     private let lock: NSLock
     private var finished = false
     private var continuation: CheckedContinuation<Void, Never>?
+    // Written under the state lock before finishLocked(), read only after wait().
+    var cleanupFailure: Swift.Error?
 
     init(lock: NSLock) { self.lock = lock }
 
@@ -489,9 +491,6 @@ fileprivate final class UniFfiStreamState<Element: Sendable>: @unchecked Sendabl
             })
         } catch {
             outcome = .failure(error)
-            // Rust may have removed the subscription after a failed cleanup.
-            // A subsequent close of that handle can no longer recover the error.
-            if !(error is CancellationError) { owner?.recordFailure(error) }
         }
         // The native next closure has now returned, including the Rust driver's
         // consuming terminal and host lift. Never acknowledge from inside that
@@ -499,6 +498,12 @@ fileprivate final class UniFfiStreamState<Element: Sendable>: @unchecked Sendabl
         var itemFinished = false
         var itemContinuation: CheckedContinuation<Void, Never>?
         let cancelled = lock.withLock {
+            // Rust can remove the subscription while returning a cleanup failure
+            // from next. Publish it even if a concurrent close already set stopped.
+            // Typed item errors arrive as .success(.error), not driver failures.
+            if case let .failure(error) = outcome!, owner != nil, !(error is CancellationError) {
+                rustCompletionLocked().cleanupFailure = error
+            }
             if stopped { return true }
             switch outcome! {
             case .success(.item):
@@ -521,7 +526,6 @@ fileprivate final class UniFfiStreamState<Element: Sendable>: @unchecked Sendabl
                 let streamError: Swift.Error?
                 switch outcome! {
                 case let .success(.error(error)) where owner != nil: streamError = error
-                case let .failure(error) where owner != nil && !(error is CancellationError): streamError = error
                 default: streamError = nil
                 }
                 // Release an unclaimed result before waking a concurrent closer.
@@ -559,12 +563,18 @@ fileprivate final class UniFfiStreamState<Element: Sendable>: @unchecked Sendabl
         continuation?.resume()
     }
 
+    private func rustCompletionLocked() -> UniFfiRustNextCloseWaiter {
+        if let rustNextCloseWaiter { return rustNextCloseWaiter }
+        let waiter = UniFfiRustNextCloseWaiter(lock: lock)
+        rustNextCloseWaiter = waiter
+        return waiter
+    }
+
     // Caller holds the state lock; resumption and unclaimed value release stay outside.
     private func finishRustNextLocked(acknowledgesTerminal: Bool) -> CheckedContinuation<Void, Never>? {
         precondition(rustNextInFlight)
         rustNextInFlight = false
         let continuation = rustNextCloseWaiter?.finishLocked()
-        rustNextCloseWaiter = nil
         // Preserve any existing close owner's success or failure.
         if acknowledgesTerminal && closeTask == nil {
             rustTerminalAcknowledged = true
@@ -580,8 +590,7 @@ fileprivate final class UniFfiStreamState<Element: Sendable>: @unchecked Sendabl
         if rustTerminalAcknowledged { return nil }
         stopped = true
         let pending = nextTask
-        let pendingRust = rustNextInFlight ? UniFfiRustNextCloseWaiter(lock: lock) : nil
-        rustNextCloseWaiter = pendingRust
+        let pendingRust = rustNextInFlight ? rustCompletionLocked() : rustNextCloseWaiter
         let handle = handle
         let cancel = cancelFunc
         let close = closeFunc
@@ -592,13 +601,14 @@ fileprivate final class UniFfiStreamState<Element: Sendable>: @unchecked Sendabl
                 // Native close requests cancellation and owns its acknowledgement.
                 // A fire-and-forget cancel could consume a cleanup error first.
                 defer { owner.finished() }
+                var closeFailure: Swift.Error?
                 do { try await close(handle) }
-                catch {
+                catch { closeFailure = error }
+                await pendingRust?.wait()
+                if let error = closeFailure ?? pendingRust?.cleanupFailure {
                     owner.recordFailure(error)
-                    await pendingRust?.wait()
                     throw error
                 }
-                await pendingRust?.wait()
             } else {
                 pending?.cancel()
                 cancel(handle)

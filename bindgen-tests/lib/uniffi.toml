@@ -4,7 +4,7 @@
 
 # The native test crates enable unified-async and consume this shared contract.
 [bindings.lifecycle]
-close_methods = { UnifiedLifecycle = "close", UnifiedOwner = "close", UnifiedLease = "finish" }
+close_methods = { UnifiedLifecycle = "close", UnifiedOwner = "close", UnifiedLease = "finish", UnifiedRustHost = "close" }
 cleanup_methods = ["UnifiedLifecycle.acquire", "UnifiedLifecycle.give_back"]
 
 #

@@ -296,6 +296,30 @@ fileprivate func mergedItemCases() async throws {
 fileprivate enum TerminalGateError: Error { case business, close, lift }
 
 fileprivate func terminalAcknowledgementCases() async throws {
+    do {
+        let owner = UniFfiStreamOwner()
+        let entered = Signal(), closeEntered = Signal(), release = Signal()
+        let stream = UniFfiStream<Int>(rustSubscriptionHandle: 24, owner: owner, next: { _ in
+            entered.fire()
+            await release.wait()
+            throw TerminalGateError.close
+        }, cancel: { _ in }, close: { _ in
+            // Rust has already removed the subscription. Only next can report the failure.
+            closeEntered.fire()
+        })
+        let next = Task { var iterator = stream.makeAsyncIterator(); return try await iterator.next() }
+        await entered.wait()
+        let closing = Task { try await stream.close() }
+        await closeEntered.wait()
+        release.fire()
+        do { try await closing.value; preconditionFailure("close missed the in-flight cleanup failure") }
+        catch TerminalGateError.close {}
+        do { _ = try await next.value; preconditionFailure("next lost its cleanup failure") }
+        catch TerminalGateError.close {}
+        do { try await owner.close {}; preconditionFailure("owner missed the shared failure") }
+        catch TerminalGateError.close {}
+        print("PASS close joins an in-flight native next before publishing its cleanup result")
+    }
     for business in [false, true] {
         let freeEntered = Signal(), freed = Signal(), returned = Signal(), closed = Signal()
         let freeRelease = DispatchSemaphore(value: 0)
@@ -387,7 +411,7 @@ fileprivate func terminalAcknowledgementCases() async throws {
         precondition(closed.isSet && nextEntered.isSet == pulled)
         print("PASS native nonterminal/uncollected close preserved: pulled=\(pulled)")
     }
-    print("8 opt3 native terminal ACK scenarios passed")
+    print("9 opt3 native terminal ACK scenarios passed")
 }
 
 fileprivate func mergedRustFrameCases() async throws {

@@ -385,6 +385,17 @@ pub trait UnifiedHost: SendOutsideWasm + uniffi::async_runtime::SyncOutsideWasm 
 
 #[derive(uniffi::Object)]
 pub struct UnifiedRustHost;
+
+#[uniffi::export]
+impl UnifiedRustHost {
+    #[uniffi::constructor]
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub async fn close(&self) {}
+}
+
 #[uniffi::export]
 impl UnifiedHost for UnifiedRustHost {
     async fn value(&self, value: u32) -> u32 {

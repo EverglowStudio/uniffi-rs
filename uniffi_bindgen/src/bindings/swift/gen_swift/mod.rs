@@ -237,11 +237,22 @@ impl Config {
         self.has_lifecycle(object) && object.methods().iter().any(|method| method.is_stream())
     }
 
-    // Even an infallible synchronous stream factory can reject a closed owner.
+    // A managed implementation can reject a stream after close. The protocol,
+    // its proxy and callback calls must allow that even when the implementation
+    // is defined in another component.
     fn is_throwing(&self, callable: &impl Callable) -> bool {
-        callable.throws_type().is_some()
-            || callable.is_async()
-            || (callable.is_stream() && self.is_lifecycle_method(callable.ffi_func().name()))
+        if callable.throws_type().is_some() || callable.is_async() {
+            return true;
+        }
+        if !callable.is_stream() {
+            return false;
+        }
+        self.is_lifecycle_method(callable.ffi_func().name())
+            || match callable.self_type() {
+                Some(Type::Object { imp, .. }) => imp.is_trait_interface(),
+                Some(Type::CallbackInterface { .. }) => true,
+                _ => false,
+            }
     }
 
     fn is_lifecycle_close(&self, ffi_name: &str) -> bool {
