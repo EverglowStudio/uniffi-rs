@@ -394,7 +394,8 @@ export function initializeWithGlue(glue: unknown, input?: unknown): Promise<void
 
 Both functions and automatic initialization share one one-shot promise and one
 `BackendSession`. `initialize()` lazily imports the planned wasm-bindgen glue
-and defaults to `new URL(<planned wasm path>, import.meta.url)`.
+and defaults to `{ module_or_path: new URL(<planned wasm path>, import.meta.url) }`.
+Explicit initialization options pass through to the loader unchanged.
 `initializeWithGlue` accepts a glue module, its promise, or a loader function;
 the first initialization selects the glue and input. The ordinary business
 entry exports no initialization `ready`, `init`, session, or module-level close.
