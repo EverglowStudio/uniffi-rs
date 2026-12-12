@@ -150,17 +150,14 @@ fileprivate func readInt<T: FixedWidthInteger>(_ reader: inout (data: Data, offs
     return value.bigEndian
 }
 
-// Reads an arbitrary number of bytes, to be used to read
-// raw bytes, this is useful when lifting strings
-fileprivate func readBytes(_ reader: inout (data: Data, offset: Data.Index), count: Int) throws -> Array<UInt8> {
-    let range = reader.offset..<(reader.offset+count)
-    guard reader.data.count >= range.upperBound else {
+// RustBuffer is freed after decoding. Return owned Data in one copy, never
+// a slice borrowing its storage, and validate the signed length before indexing.
+fileprivate func readBytes(_ reader: inout (data: Data, offset: Data.Index), count: Int) throws -> Data {
+    guard count >= 0, count <= reader.data.endIndex - reader.offset else {
         throw UniffiInternalError.bufferOverflow
     }
-    var value = [UInt8](repeating: 0, count: count)
-    value.withUnsafeMutableBufferPointer({ buffer in
-        reader.data.copyBytes(to: buffer, from: range)
-    })
+    let range = reader.offset..<(reader.offset + count)
+    let value = reader.data.subdata(in: range)
     reader.offset = range.upperBound
     return value
 }
@@ -249,12 +246,12 @@ extension FfiConverterRustBuffer {
     @_documentation(visibility: private)
 #endif
     public static func lift(_ buf: RustBuffer) throws -> SwiftType {
+        defer { buf.deallocate() }
         var reader = createReader(data: Data(rustBuffer: buf))
         let value = try read(from: &reader)
         if hasRemaining(reader) {
             throw UniffiInternalError.incompleteData
         }
-        buf.deallocate()
         return value
     }
 

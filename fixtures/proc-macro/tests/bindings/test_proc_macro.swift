@@ -16,6 +16,15 @@ assert(takeTwo(two: two) == "a")
 let rwb = RecordWithBytes(someBytes: Data([1, 2, 3]))
 assert(takeRecordWithBytes(rwb: rwb) == Data([1, 2, 3]))
 
+// Keep decoded data alive across other FFI calls after Rust frees its buffer.
+let payload = Data(repeating: 0xa5, count: 1_048_576)
+let retained = takeRecordWithBytes(rwb: RecordWithBytes(someBytes: payload))
+for size in [0, 1, 15, 16, payload.count] {
+    let bytes = Data(repeating: 0x5a, count: size)
+    assert(takeRecordWithBytes(rwb: RecordWithBytes(someBytes: bytes)) == bytes)
+}
+assert(retained == payload)
+
 assert(MaybeBool.true.next() == MaybeBool.false)
 assert(!MixedEnum.none.isNotNone())
 assert(MixedEnum.int(1).isNotNone())
