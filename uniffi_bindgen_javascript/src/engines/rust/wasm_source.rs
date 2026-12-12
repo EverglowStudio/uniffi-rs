@@ -1761,11 +1761,11 @@ fn lower_js_expr(
             let inner_expr = lower_js_expr(package, &nested, quote!(item_value))?;
             quote! {
                 {
-                    let array: js_sys::Array = #expression.dyn_into()
-                        .map_err(|_| JsValue::from_str("expected array for set"))?;
+                    let set: js_sys::Set = #expression.dyn_into()
+                        .map_err(|_| JsValue::from_str("expected Set"))?;
                     let mut values = ::std::collections::HashSet::new();
-                    for index in 0..array.length() {
-                        let item_value = array.get(index);
+                    for item in set.values() {
+                        let item_value = item?;
                         values.insert((#inner_expr)?);
                     }
                     Ok::<_, JsValue>(values)
@@ -1900,7 +1900,7 @@ fn lift_js_expr(binding: &RustValueBinding, expression: TokenStream) -> Result<T
                 }
             }
         }
-        ConversionRecipe::Sequence(inner) | ConversionRecipe::Set(inner) => {
+        ConversionRecipe::Sequence(inner) => {
             let nested = nested_binding(binding, inner, RustType::Unit);
             let inner_expr = lift_js_expr(&nested, quote!(item_value))?;
             quote! {
@@ -1910,6 +1910,19 @@ fn lift_js_expr(binding: &RustValueBinding, expression: TokenStream) -> Result<T
                         array.push(&(#inner_expr)?);
                     }
                     Ok::<JsValue, JsValue>(array.into())
+                }
+            }
+        }
+        ConversionRecipe::Set(inner) => {
+            let nested = nested_binding(binding, inner, RustType::Unit);
+            let inner_expr = lift_js_expr(&nested, quote!(item_value))?;
+            quote! {
+                {
+                    let set = js_sys::Set::default();
+                    for item_value in #expression {
+                        set.add(&(#inner_expr)?);
+                    }
+                    Ok::<JsValue, JsValue>(set.into())
                 }
             }
         }
@@ -2029,21 +2042,7 @@ fn lower_expr(
                 }
             }
         }
-        ConversionRecipe::Set(inner) => {
-            let nested = nested_binding(binding, inner, RustType::Unit);
-            let inner_expr = lower_js_expr(package, &nested, quote!(item_value))?;
-            quote! {
-                {
-                    let array: js_sys::Array = #expression.dyn_into().map_err(|_| JsValue::from_str("expected array for set"))?;
-                    let mut values = ::std::collections::HashSet::new();
-                    for index in 0..array.length() {
-                        let item_value = array.get(index);
-                        values.insert((#inner_expr)?);
-                    }
-                    Ok::<_, JsValue>(values)
-                }
-            }
-        }
+        ConversionRecipe::Set(_) => lower_js_expr(package, binding, expression)?,
         ConversionRecipe::Map(key, value) => {
             let (key_binding, value_binding) = map_bindings(binding, key, value);
             let key_expr = lower_js_expr(package, &key_binding, quote!(key_value))?;
@@ -2144,19 +2143,7 @@ fn lift_expr(binding: &RustValueBinding, expression: TokenStream) -> Result<Toke
                 }
             }
         }
-        ConversionRecipe::Set(inner) => {
-            let nested = nested_binding(binding, inner, RustType::Unit);
-            let inner_expr = lift_js_expr(&nested, quote!(item_value))?;
-            quote! {
-                {
-                    let array = js_sys::Array::new();
-                    for item_value in #expression {
-                        array.push(&(#inner_expr)?);
-                    }
-                    Ok::<JsValue, JsValue>(array.into())
-                }
-            }
-        }
+        ConversionRecipe::Set(_) => lift_js_expr(binding, expression)?,
         ConversionRecipe::Map(key, value) => {
             let (key_binding, value_binding) = map_bindings(binding, key, value);
             let key_expr = lift_js_expr(&key_binding, quote!(key_value))?;

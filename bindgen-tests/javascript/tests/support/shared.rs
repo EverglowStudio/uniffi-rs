@@ -517,7 +517,7 @@ resolver = "3"
         src.join("lib.rs"),
         r#"
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     pin::Pin,
     sync::{Arc, Mutex, OnceLock},
@@ -568,6 +568,8 @@ pub struct MatrixBoxedContainers {
     pub predicates: Vec<Box<MatrixPredicate>>,
     pub nodes: HashMap<String, Option<Box<MatrixNode>>>,
     pub values: Box<Vec<Option<Box<u32>>>>,
+    pub weights: HashMap<Box<String>, u32>,
+    pub members: HashSet<Box<u32>>,
 }
 
 #[uniffi::export]
@@ -981,24 +983,41 @@ pub fn generate_runtime_matrix_tree(
     )
     .expect("generator should succeed for final JavaScript runtime matrix fixture");
 
-    let declarations =
-        std::fs::read_to_string(out_dir.join("components/runtime_matrix_core/index.d.ts"))
-            .expect("runtime matrix public declarations should exist");
-    for transparent_shape in [
-        "readonly tag: \"Not\"; readonly operand: MatrixPredicate }",
-        "next: MatrixNode | null;",
-        "predicates: Array<MatrixPredicate>;",
-        "nodes: Map<string, MatrixNode | null>;",
-        "values: Array<number | null>;",
-        "roundtripBoxedPredicate(value: MatrixPredicate): MatrixPredicate;",
-        "roundtripBoxedNode(value: MatrixNode): MatrixNode;",
-        "roundtripBoxedContainers(value: MatrixBoxedContainers): MatrixBoxedContainers;",
-    ] {
-        assert!(
-            declarations.contains(transparent_shape),
-            "Box must remain transparent in public declarations: missing {transparent_shape}\n{declarations}"
-        );
-    }
+    let consumer = out_dir.join("boxed-values.mts");
+    std::fs::write(
+        &consumer,
+        r#"import type { MatrixNode, MatrixPredicate, Namespace } from "./components/runtime_matrix_core/index.js";
+declare const api: Namespace;
+const predicate: MatrixPredicate = api.roundtripBoxedPredicate({
+  tag: "Not", operand: { tag: "Value", value: false },
+});
+const node: MatrixNode = api.roundtripBoxedNode({ value: 0, next: null });
+const result = api.roundtripBoxedContainers({
+  predicates: [predicate], nodes: new Map([["child", node.next]]),
+  values: [0, null], weights: new Map([["a", 1]]), members: new Set([2]),
+});
+const first: MatrixPredicate = result.predicates[0];
+if (first.tag === "Not") api.roundtripBoxedPredicate(first.operand);
+const nodes: Map<string, MatrixNode | null> = result.nodes;
+const values: Array<number | null> = result.values;
+const weights: Map<string, number> = result.weights;
+const members: Set<number> = result.members;
+"#,
+    )
+    .unwrap();
+    let typecheck = Command::new(required_typescript_compiler())
+        .args([
+            "--strict", "--noEmit", "--target", "ES2022", "--module", "NodeNext",
+        ])
+        .arg(consumer)
+        .output()
+        .unwrap();
+    assert!(
+        typecheck.status.success(),
+        "boxed values must be transparent in TypeScript:\n{}{}",
+        String::from_utf8_lossy(&typecheck.stdout),
+        String::from_utf8_lossy(&typecheck.stderr),
+    );
     package
 }
 
@@ -1018,9 +1037,10 @@ pub fn runtime_matrix_driver(
 import { deepStrictEqual } from "node:assert/strict";
 import { createRequire } from "node:module";
 import * as root from "__UNIFFI_RUNTIME_MATRIX_PUBLIC_IMPORT__";
+import * as platform from "__UNIFFI_RUNTIME_MATRIX_PLATFORM_IMPORT__";
 
 const require = createRequire(import.meta.url);
-if (root.ready !== undefined) await root.ready;
+if ("initialize" in platform) await platform.initialize();
 const api = root.runtime_matrix_core;
 __UNIFFI_RUNTIME_MATRIX_SETUP__
 const raw = __UNIFFI_RUNTIME_MATRIX_RAW__;
@@ -1062,10 +1082,14 @@ const containers = {
   predicates: [predicate, leaf],
   nodes: new Map([["present", node], ["absent", null]]),
   values: [null, 0, 42],
+  weights: new Map([["", 0], ["高", 99]]),
+  members: new Set([0, 42, 0xffffffff]),
 };
 deepStrictEqual(api.roundtripBoxedContainers(containers), containers,
-  "Box stays transparent inside Vec/Map/Option and around nested containers");
-const emptyContainers = { predicates: [], nodes: new Map(), values: [] };
+  "Box stays transparent in containers, including Map keys and Set members");
+const emptyContainers = {
+  predicates: [], nodes: new Map(), values: [], weights: new Map(), members: new Set(),
+};
 deepStrictEqual(api.roundtripBoxedContainers(emptyContainers), emptyContainers,
   "boxed empty containers remain empty");
 
@@ -1083,7 +1107,7 @@ const hasRawOperationSurface = [rawStart, rawNext, rawEnumStart, rawEnumNext,
 assert(!hasRawOperationSurface, "raw operation exports must remain private");
 assert(typeof raw.__uniffi_backend_factory === "function",
   "native Wasm/N-API surface must export only its backend factory");
-const transport = raw.__uniffi_backend_factory(root.session.host);
+const transport = raw.__uniffi_backend_factory(platform.session.host);
 function unwrapTransport(rawValue: unknown): unknown {
   assert((rawValue as { kind?: unknown })?.kind === "value", "backend calls use the value envelope");
   return (rawValue as { value?: unknown }).value;
@@ -1189,7 +1213,7 @@ const objectResult = await buffers.next();
 assert(objectResult.done === false && objectResult.value.unknownValue() === "object-unknown"
   && objectResult.value.napiValue() === 17 && objectResult.value.bufferValue() === "object-buffer",
   "public object stream item executes through bridge");
-objectResult.value.dispose();
+platform.releaseReference(objectResult.value);
 assert((await buffers.next()).done === true, "public object stream reaches Done");
 assert(api.probeSnapshot("object-live").objectDrops === 1n,
   "normal output stream object release is exactly once");
@@ -1198,7 +1222,7 @@ api.resetProbe("object-cancel");
 const cancelledObjectStream = api.bufferItems("object-cancel");
 const cancelledObject = await cancelledObjectStream.next();
 assert(cancelledObject.done === false, "cancel object stream item is present");
-cancelledObject.value.dispose();
+platform.releaseReference(cancelledObject.value);
 await cancelledObjectStream.cancel();
 assert(api.probeSnapshot("object-cancel").objectDrops === 1n,
   "cancelled output stream object release is exactly once");
@@ -1259,23 +1283,26 @@ __UNIFFI_RUNTIME_MATRIX_NON_SEND_ASSERTIONS__
 // Item has been produced. Orderly close must wait for that in-flight next and
 // its release; no deadline may report successful cleanup while it is held.
 api.resetProbe("object-late");
-const lateBackend = root.session.backend as {
+const lateBackend = platform.session.backend as {
   invokeAsync: (operationId: number, args: unknown[]) => Promise<unknown>;
   cancelOutputStream: (handle: unknown) => Promise<unknown>;
 };
 const nativeInvokeAsync = lateBackend.invokeAsync.bind(lateBackend);
-const nativeCancelOutputStream = lateBackend.cancelOutputStream.bind(lateBackend);
 let lateRawEnvelope: unknown = null;
 let releaseLateRaw: (() => void) | null = null;
 let markLateRawReady: ((value: unknown) => void) | null = null;
 const lateRawReady = new Promise<unknown>((resolve): void => { markLateRawReady = resolve; });
+const cancelled = Promise.withResolvers<void>();
 // The native backend is intentionally immutable. Install a session-local
 // mutable facade whose methods are defined up front; its closures delay
 // exactly one operation without mutating/faking the production backend.
-root.session.backend = {
+platform.session.backend = {
   invokeSync: lateBackend.invokeSync.bind(lateBackend),
   invokeAsync: (operationId: number, args: unknown[]): Promise<unknown> => {
     const pending = nativeInvokeAsync(operationId, args);
+    if (operationId === streamOperationIds.bufferCancel) {
+      pending.then(() => cancelled.resolve(), cancelled.reject);
+    }
     if (operationId !== streamOperationIds.bufferNext) return pending;
     return pending.then((raw) => new Promise<unknown>((resolve): void => {
       lateRawEnvelope = raw;
@@ -1284,9 +1311,7 @@ root.session.backend = {
     }));
   },
   releaseObject: lateBackend.releaseObject.bind(lateBackend),
-  cancelOutputStream: (handle: unknown): Promise<unknown> => {
-    return nativeCancelOutputStream(handle);
-  },
+  cancelOutputStream: lateBackend.cancelOutputStream.bind(lateBackend),
   releaseOutputStream: lateBackend.releaseOutputStream.bind(lateBackend),
   close: lateBackend.close.bind(lateBackend),
 };
@@ -1301,11 +1326,12 @@ const lateReady = await Promise.race([
 ]);
 assert(lateReady !== "timeout" && lateRawEnvelope !== null,
   "real object stream produced a delayed raw Item");
-let closeSettled = false;
-const sessionClose = root.session.close();
-sessionClose.then((): void => { closeSettled = true; }, (): void => { closeSettled = true; });
-await new Promise<void>((resolve): void => { setTimeout(resolve, 25); });
-assert(!closeSettled, "orderly close must wait for the delayed native next");
+const sessionClose = platform.close();
+await Promise.race([
+  cancelled.promise,
+  sessionClose.then(() => { throw new Error("close settled before native cancellation"); }),
+]);
+assert(platform.session.phase === "closing", "orderly close must wait for the delayed native next");
 releaseLateRaw?.();
 const closeResult = await Promise.race([
   sessionClose.then((): string => "closed"),
@@ -1333,12 +1359,16 @@ console.log("ok");
 
     TEMPLATE
         .replace("__UNIFFI_RUNTIME_MATRIX_PUBLIC_IMPORT__", public_import)
+        .replace(
+            "__UNIFFI_RUNTIME_MATRIX_PLATFORM_IMPORT__",
+            &public_import.replace("index.js", "platform.js"),
+        )
         .replace("__UNIFFI_RUNTIME_MATRIX_SETUP__", setup)
         .replace("__UNIFFI_RUNTIME_MATRIX_RAW__", raw_expression)
         .replace(
             "__UNIFFI_RUNTIME_MATRIX_OPERATION_IDS__",
             &format!(
-                "{{ resetProbe: {}, probeSnapshot: {}, recordStart: {}, recordNext: {}, enumStart: {}, enumNext: {}, bufferStart: {}, bufferNext: {}, errorStart: {}, errorNext: {}, objectConstructor: {}, objectUnknown: {}, objectNapi: {}, objectBuffer: {} }}",
+                "{{ resetProbe: {}, probeSnapshot: {}, recordStart: {}, recordNext: {}, enumStart: {}, enumNext: {}, bufferStart: {}, bufferNext: {}, bufferCancel: {}, errorStart: {}, errorNext: {}, objectConstructor: {}, objectUnknown: {}, objectNapi: {}, objectBuffer: {} }}",
                 operation_ids.reset_probe,
                 operation_ids.probe_snapshot,
                 operation_ids.record_start,
@@ -1347,6 +1377,7 @@ console.log("ok");
                 operation_ids.enum_next,
                 operation_ids.buffer_start,
                 operation_ids.buffer_next,
+                operation_ids.buffer_cancel,
                 operation_ids.error_start,
                 operation_ids.error_next,
                 operation_ids.object_constructor,
@@ -2272,6 +2303,7 @@ pub struct RuntimeMatrixOperationIds {
     pub enum_next: u32,
     pub buffer_start: u32,
     pub buffer_next: u32,
+    pub buffer_cancel: u32,
     pub error_start: u32,
     pub error_next: u32,
     pub object_constructor: u32,
@@ -2280,7 +2312,10 @@ pub struct RuntimeMatrixOperationIds {
     pub object_buffer: u32,
 }
 
-fn runtime_matrix_stream_slots(package: &GeneratedPackage, operation_name: &str) -> (u32, u32) {
+fn runtime_matrix_stream_slots(
+    package: &GeneratedPackage,
+    operation_name: &str,
+) -> (u32, u32, u32) {
     let operations = &package
         .normalized
         .rust
@@ -2318,7 +2353,8 @@ fn runtime_matrix_stream_slots(package: &GeneratedPackage, operation_name: &str)
         .slot_operation_ids
         .get(&OperationKind::OutputStreamNext)
         .unwrap_or_else(|| panic!("runtime matrix operation {operation_name} has no stream next"));
-    (start.index(), next.index())
+    let cancel = group.slot_operation_ids[&OperationKind::OutputStreamCancel];
+    (start.index(), next.index(), cancel.index())
 }
 
 pub fn runtime_matrix_operation_ids(package: &GeneratedPackage) -> RuntimeMatrixOperationIds {
@@ -2339,10 +2375,11 @@ pub fn runtime_matrix_operation_ids(package: &GeneratedPackage) -> RuntimeMatrix
             .map(|operation| operation.operation_id.index())
             .unwrap_or_else(|| panic!("runtime matrix function {name} is missing"))
     };
-    let (record_start, record_next) = runtime_matrix_stream_slots(package, "record_items");
-    let (enum_start, enum_next) = runtime_matrix_stream_slots(package, "enum_items");
-    let (buffer_start, buffer_next) = runtime_matrix_stream_slots(package, "buffer_items");
-    let (error_start, error_next) = runtime_matrix_stream_slots(package, "typed_error_items");
+    let (record_start, record_next, _) = runtime_matrix_stream_slots(package, "record_items");
+    let (enum_start, enum_next, _) = runtime_matrix_stream_slots(package, "enum_items");
+    let (buffer_start, buffer_next, buffer_cancel) =
+        runtime_matrix_stream_slots(package, "buffer_items");
+    let (error_start, error_next, _) = runtime_matrix_stream_slots(package, "typed_error_items");
     let object_constructor = package
         .normalized
         .rust
@@ -2387,6 +2424,7 @@ pub fn runtime_matrix_operation_ids(package: &GeneratedPackage) -> RuntimeMatrix
         enum_next,
         buffer_start,
         buffer_next,
+        buffer_cancel,
         error_start,
         error_next,
         object_constructor,

@@ -2108,7 +2108,7 @@ fn render_temporal_helpers(flavor: NativeFlavor) -> Result<String> {
 
         // Rust allocation indirection is transparent at the JS boundary.
         // napi-rs does not implement these traits for Box<T>.
-        #[derive(Clone, Debug)]
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
         pub struct __UniffiNapiBox<T>(Box<T>);
 
         impl<T: TypeName> TypeName for __UniffiNapiBox<T> {
