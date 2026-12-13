@@ -1,6 +1,7 @@
 //! Direct S03 declarations: no async/stream adapter hiding the source signature.
 use crate::{gate, update, CleanupOnDrop, FixtureError, ProbeStream};
 use futures_util::{stream, StreamExt};
+use rust_runtime::{BoxFuture, SendOutsideWasm, SyncOutsideWasm};
 use std::{
     future::Future,
     pin::Pin,
@@ -8,10 +9,7 @@ use std::{
     task::{Context, Poll},
 };
 use uniffi::deps::futures_core::Stream;
-use uniffi::{
-    async_runtime::{BoxFuture, SendOutsideWasm, SyncOutsideWasm},
-    UniFfiInputStream,
-};
+use uniffi::UniFfiInputStream;
 
 #[uniffi::export]
 pub fn direct_future(value: u32) -> impl Future<Output = u32> + SendOutsideWasm {
@@ -105,7 +103,7 @@ pub fn cleanup_events(id: u32) -> impl Stream<Item = u32> + Send + 'static {
 pub async fn cancelled_factory(id: u32) -> impl Stream<Item = u32> + Send + 'static {
     let stream = CleanupStream { id, pending: false };
     update(id, |s| s.started += 1);
-    uniffi::async_runtime::current_context().unwrap().cancel();
+    rust_runtime::current_context().unwrap().cancel();
     stream
 }
 
@@ -415,7 +413,7 @@ impl StreamService {
         &self,
         input: UniFfiInputStream<u32, FixtureError>,
     ) -> uniffi::UniFfiStream<u32, FixtureError> {
-        uniffi::async_runtime::current_context().unwrap().cancel();
+        rust_runtime::current_context().unwrap().cancel();
         Box::pin(input)
     }
 }

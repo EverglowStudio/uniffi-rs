@@ -181,5 +181,6 @@ Yes.  This will vary for each runtime, but the typical procedure is:
 - Keep a reference to the runtime
 - Use a bridge function like [tokio::Runtime::spawn](https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#method.spawn) to await a future that runs in that runtime.
 
-There's also the `uniffi::async_runtime` macro attribute to help with this, but it's not clear if we
-want to continue to support it ([#1726](https://github.com/mozilla/uniffi-rs/issues/1726)).
+Use `#[uniffi::export(async_runtime = "tokio")]` with the `tokio` feature to
+select the Tokio adapter for an export. The separate `async-runtime` feature
+connects FFI cancellation and cleanup to the shared `rust-runtime` crate.

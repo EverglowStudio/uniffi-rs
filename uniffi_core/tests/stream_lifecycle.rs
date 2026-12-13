@@ -1,5 +1,6 @@
 #![cfg(all(feature = "async-runtime", not(target_arch = "wasm32")))]
 use futures::{channel::oneshot, future::pending, poll, Stream, StreamExt};
+use rust_runtime::{self as rt, CallContext, CancellationToken};
 use std::{
     future::Future,
     pin::Pin,
@@ -10,10 +11,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use uniffi_core::{
-    async_runtime::{self as rt, CallContext, CancellationToken},
-    *,
-};
+use uniffi_core::*;
 
 struct UniFfiTag;
 
@@ -266,7 +264,7 @@ async fn local_probe(
     let (probe, counts, release) = probe(Some(Some(Ok(None))));
     let stream = executor
         .spawn(move || async move {
-            rt::local_stream(LocalProbe {
+            ffi_local_stream(LocalProbe {
                 owner: std::thread::current().id(),
                 rc: std::rc::Rc::new(()),
                 probe,
@@ -287,7 +285,7 @@ async fn local_probe(
 fn local_stream_constructs_polls_drops_and_cleans_on_owner_without_prefetch() {
     block_on(async {
         assert!(matches!(
-            rt::local_stream(futures::stream::pending::<Result<u32, String>>()),
+            ffi_local_stream(futures::stream::pending::<Result<u32, String>>()),
             Err(rt::LocalError::NoOwner)
         ));
         let executor = rt::LocalExecutor::new(1).unwrap();
@@ -515,7 +513,7 @@ fn local_method_returns_only_the_send_proxy() {
             .call(|value| {
                 Box::pin(async move {
                     let local = value.clone();
-                    rt::local_stream(futures::stream::once(
+                    ffi_local_stream(futures::stream::once(
                         async move { Ok::<_, String>(*local) },
                     ))
                     .unwrap()
@@ -528,6 +526,41 @@ fn local_method_returns_only_the_send_proxy() {
         drop(stream);
         object.close().await.unwrap();
         executor.close().await.unwrap();
+    });
+}
+
+#[test]
+fn local_owner_panic_is_distinct_from_a_business_error_and_eof() {
+    block_on(async {
+        let owner = rt::LocalExecutor::new(1).unwrap();
+        for outcome in [Ok(None), Ok(Some(Err("item error"))), Err(())] {
+            let stream = owner
+                .spawn(move || async move {
+                    let stream = futures::stream::poll_fn::<Result<u32, &str>, _>(move |_| {
+                        Poll::Ready(outcome.expect("owner poll failed"))
+                    });
+                    ffi_local_stream(stream).unwrap()
+                })
+                .await
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
+            let reg = registry();
+            let handle = rust_stream_new(reg, stream);
+            let step = rust_stream_next_async(reg, handle).await;
+            match outcome {
+                Ok(None) => assert_eq!(step.unwrap(), UniFfiStreamStep::Done),
+                Ok(Some(Err(error))) => assert_eq!(step.unwrap(), UniFfiStreamStep::Error(error)),
+                Err(()) => assert_eq!(
+                    step.unwrap_err().error.downcast_ref::<rt::TaskError>(),
+                    Some(&rt::TaskError::Panicked)
+                ),
+                Ok(Some(Ok(_))) => unreachable!(),
+            }
+            assert!(reg.lock().unwrap().is_empty());
+        }
+        owner.close().await.unwrap();
     });
 }
 
@@ -608,7 +641,7 @@ fn local_poll_registered_cleanup_belongs_to_subscription_not_each_next() {
             dropped: dropped.clone(),
         };
         let stream = owner
-            .spawn(move || async move { rt::local_stream(stream).unwrap() })
+            .spawn(move || async move { ffi_local_stream(stream).unwrap() })
             .await
             .unwrap()
             .wait()

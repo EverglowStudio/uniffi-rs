@@ -14,5 +14,8 @@ uniffi = { workspace = true }
 uniffi_meta = { path = "../../uniffi_meta" }
 uniffi_core = { path = "../../uniffi_core" }
 
+[dev-dependencies]
+rust-runtime.workspace = true
+
 [features]
 ffi-trace = ["uniffi/ffi-trace"]

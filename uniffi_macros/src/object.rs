@@ -97,7 +97,7 @@ pub fn expand_object(input: DeriveInput, options: DeriveOptions) -> syn::Result<
     let ident = object.ident();
     let is_local = object.attr.local.is_some();
     let handle_type = if is_local {
-        quote!(::uniffi::async_runtime::LocalObject<#ident>)
+        quote!(::uniffi::deps::LocalObject<#ident>)
     } else {
         quote!(#ident)
     };

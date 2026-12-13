@@ -1,10 +1,8 @@
 #![cfg(all(feature = "async-runtime", not(target_arch = "wasm32")))]
 
+use rust_runtime::{LocalExecutor, LocalObject};
 use std::{cell::Cell, rc::Rc, sync::Arc};
-use uniffi::{
-    async_runtime::{LocalExecutor, LocalObject},
-    FfiConverter,
-};
+use uniffi::FfiConverter;
 
 #[derive(uniffi::Object)]
 #[uniffi(local)]
@@ -71,7 +69,7 @@ fn generated_local_helpers_and_ffi_handles_transfer_only_the_proxy() {
             Counter::__uniffi_local_close(read).await.unwrap();
             assert_eq!(
                 Counter::__uniffi_local_get(lifted).await,
-                Err(uniffi::async_runtime::LocalError::Closed)
+                Err(rust_runtime::LocalError::Closed)
             );
             owner.close().await.unwrap();
         });

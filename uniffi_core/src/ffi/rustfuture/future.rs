@@ -79,9 +79,9 @@ use super::{
     FutureLowerReturn, RustFutureCallback, RustFutureContinuationBoundCallback, RustFuturePoll,
     Scheduler, UniffiCompatibleFuture,
 };
-#[cfg(feature = "async-runtime")]
-use crate::async_runtime::{current_context, CallContext, CancellationToken, Run};
 use crate::{try_rust_call, FfiDefault, LiftArgsError, RustCallResult, RustCallStatus};
+#[cfg(feature = "async-runtime")]
+use rust_runtime::{current_context, CallContext, CancellationToken, Run};
 #[cfg(not(feature = "async-runtime"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{

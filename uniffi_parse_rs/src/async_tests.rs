@@ -758,8 +758,8 @@ fn foreign_trait_portable_markers_and_project_aliases_work_on_both_targets() {
         for source in [
             "trait Test { fn run(&self) -> impl Future<Output = u32> + SendOutsideWasm; }",
             "trait Test { fn run(&self) -> impl Stream<Item = u32> + SendOutsideWasm; }",
-            "trait Test { fn run(&self) -> uniffi::async_runtime::BoxFuture<'static, Result<uniffi::async_runtime::BoxStream<'static, u32>, Error>>; }",
-            "trait Test { fn run(&self) -> uniffi::async_runtime::BoxStream<'static, u32>; }",
+            "trait Test { fn run(&self) -> rust_runtime::BoxFuture<'static, Result<rust_runtime::BoxStream<'static, u32>, Error>>; }",
+            "trait Test { fn run(&self) -> rust_runtime::BoxStream<'static, u32>; }",
         ] {
             assert!(parse_foreign_bounds_trait(source, TraitExportType::TraitInterface(TraitKind::Both), target, vec![]).is_ok(), "{source}: {target}");
         }

@@ -191,7 +191,7 @@ pub(super) fn gen_local_method(
     let flatten = sig.stream_return.is_some().then(|| quote! { ? });
     if let Some(stream) = &sig.stream_return {
         let boxed = stream.box_stream(quote! { uniffi_stream });
-        let local = quote! { ::uniffi::async_runtime::local_stream(#boxed) };
+        let local = quote! { ::uniffi::ffi_local_stream(#boxed) };
         call = if sig.factory_error_ty.is_some() {
             quote! {
                 match #call {
@@ -207,9 +207,9 @@ pub(super) fn gen_local_method(
         impl #self_ident {
             #[doc(hidden)]
             pub async fn #helper(
-                __uniffi_proxy: ::std::sync::Arc<::uniffi::async_runtime::LocalObject<Self>>,
+                __uniffi_proxy: ::std::sync::Arc<::uniffi::deps::LocalObject<Self>>,
                 #(#names: #types,)*
-            ) -> ::std::result::Result<#return_ty, ::uniffi::async_runtime::LocalError> {
+            ) -> ::std::result::Result<#return_ty, ::uniffi::deps::LocalError> {
                 let uniffi_args = (#(#names,)*);
                 __uniffi_proxy.call(move |__uniffi_body| ::std::boxed::Box::pin(async move {
                     #call
@@ -256,8 +256,8 @@ pub(crate) fn gen_local_close_helper(self_ident: &Ident) -> TokenStream {
         impl #self_ident {
             #[doc(hidden)]
             pub async fn __uniffi_local_close(
-                proxy: ::std::sync::Arc<::uniffi::async_runtime::LocalObject<Self>>,
-            ) -> ::std::result::Result<(), ::uniffi::async_runtime::LocalError> {
+                proxy: ::std::sync::Arc<::uniffi::deps::LocalObject<Self>>,
+            ) -> ::std::result::Result<(), ::uniffi::deps::LocalError> {
                 proxy.close().await
             }
         }
@@ -327,7 +327,7 @@ impl ScaffoldingBits {
         let self_type = if is_trait {
             quote! { dyn #self_ident }
         } else if sig.is_local {
-            quote! { ::uniffi::async_runtime::LocalObject<#self_ident> }
+            quote! { ::uniffi::deps::LocalObject<#self_ident> }
         } else {
             quote! { #self_ident }
         };

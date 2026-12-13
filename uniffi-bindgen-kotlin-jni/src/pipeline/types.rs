@@ -66,7 +66,7 @@ pub fn type_rs(ty: &Type, context: &Context) -> Result<String> {
         Type::Interface { orig_name, imp, .. } => {
             if imp.is_local() {
                 format!(
-                    "::std::sync::Arc<uniffi::async_runtime::LocalObject<{}::{orig_name}>>",
+                    "::std::sync::Arc<uniffi::deps::LocalObject<{}::{orig_name}>>",
                     context.rust_module_path_for_type(ty)?
                 )
             } else if !imp.is_trait_interface() {

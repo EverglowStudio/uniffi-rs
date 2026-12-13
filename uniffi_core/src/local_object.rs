@@ -8,10 +8,8 @@ use std::sync::Arc;
 
 use bytes::{Buf, BufMut};
 
-use crate::{
-    async_runtime::LocalObject, check_remaining, FfiConverterArc, Handle, LiftRef, MetadataBuffer,
-    Result,
-};
+use crate::{check_remaining, FfiConverterArc, Handle, LiftRef, MetadataBuffer, Result};
+use rust_runtime::LocalObject;
 
 /// Metadata supplied by `#[derive(Object)] #[uniffi(local)]`.
 ///

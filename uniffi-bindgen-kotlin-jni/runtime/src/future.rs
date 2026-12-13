@@ -1,5 +1,6 @@
 //! Typed JNI adapter for the common call lifecycle. JNI conversion happens only
 //! after `Run` has committed the result and finished registered cleanup.
+use rust_runtime::{CallContext, CancellationToken, Cancelled, Run};
 use std::{
     future::Future,
     panic::AssertUnwindSafe,
@@ -8,22 +9,20 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 use uniffi::{
-    async_runtime::{CallContext, CancellationToken, Cancelled, Run},
-    deps::futures_util::FutureExt,
-    Handle, RustFutureCallback, RustFuturePoll, Scheduler,
+    deps::futures_util::FutureExt, Handle, RustFutureCallback, RustFuturePoll, Scheduler,
 };
 
 /// Recognize cancellation without folding owner failures into the cancel channel.
 pub fn is_cancelled(error: &anyhow::Error) -> bool {
-    error.is::<uniffi::async_runtime::Cancelled>()
+    error.is::<Cancelled>()
         || error.is::<uniffi::StreamCancelled>()
         || matches!(
-            error.downcast_ref::<uniffi::async_runtime::LocalError>(),
-            Some(uniffi::async_runtime::LocalError::Cancelled)
+            error.downcast_ref::<rust_runtime::LocalError>(),
+            Some(rust_runtime::LocalError::Cancelled)
         )
         || matches!(
-            error.downcast_ref::<uniffi::async_runtime::TaskError>(),
-            Some(uniffi::async_runtime::TaskError::Cancelled)
+            error.downcast_ref::<rust_runtime::TaskError>(),
+            Some(rust_runtime::TaskError::Cancelled)
         )
 }
 
@@ -164,11 +163,11 @@ pub unsafe fn future_free<T: Send + 'static>(handle: Handle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_runtime::current_context;
     use std::{
         cell::Cell,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
-    use uniffi::async_runtime::{current_context, Cancelled};
 
     extern "C" fn notify(data: u64, poll: RustFuturePoll) {
         // SAFETY: each test keeps the AtomicUsize alive until all polls finish.

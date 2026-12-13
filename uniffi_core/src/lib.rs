@@ -76,9 +76,6 @@ use bytes::buf::Buf;
 // Make Result<> public to support external impls of FfiConverter
 pub use anyhow::Result;
 
-#[cfg(feature = "async-runtime")]
-pub mod async_runtime;
-
 mod arc_or_owned;
 mod custom_types;
 pub mod ffi;
@@ -117,6 +114,10 @@ pub mod deps {
     pub use futures_core;
     pub use futures_util;
     pub use once_cell;
+    // Only the types and context lookup used by generated FFI adapters.
+    #[cfg(feature = "async-runtime")]
+    #[doc(hidden)]
+    pub use rust_runtime::{current_context, CallContext, Cancelled, LocalError, LocalObject};
     pub use static_assertions;
 }
 

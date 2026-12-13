@@ -39,6 +39,7 @@ goblin = { version = "0.8", optional = true }
 windows-sys = { version = "0.59", features = [ "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem" ], optional = true }
 
 [dev-dependencies]
+rust-runtime.workspace = true
 tokio = { version = "1", features = ["rt"] }
 trybuild = "1"
 

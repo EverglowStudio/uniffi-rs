@@ -42,9 +42,9 @@ pub type ForeignInputStreamCloseFuture = Pin<Box<dyn Future<Output = ()> + Send 
 pub type ForeignInputStreamCloseFuture = Pin<Box<dyn Future<Output = ()> + 'static>>;
 
 #[cfg(feature = "async-runtime")]
-use crate::async_runtime::{current_context, BoxFuture, CleanupFailed};
-#[cfg(feature = "async-runtime")]
 use futures_util::{future::Shared, FutureExt};
+#[cfg(feature = "async-runtime")]
+use rust_runtime::{current_context, BoxFuture, CleanupFailed};
 #[cfg(feature = "async-runtime")]
 type CloseDone = Shared<BoxFuture<'static, Result<(), CleanupFailed>>>;
 

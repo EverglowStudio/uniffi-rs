@@ -35,7 +35,7 @@ pub(super) fn local_method(operation: &RustOperationPlan) -> bool {
 
 pub(super) fn local_error_helper(flavor: Option<NativeFlavor>) -> TokenStream {
     let name = quote! {
-        let name = if matches!(error, ::uniffi::async_runtime::LocalError::Cancelled) {
+        let name = if matches!(error, ::uniffi::deps::LocalError::Cancelled) {
             "UniffiCancelled".to_owned()
         } else {
             format!("LocalError{error:?}")
@@ -44,7 +44,7 @@ pub(super) fn local_error_helper(flavor: Option<NativeFlavor>) -> TokenStream {
     if let Some(flavor) = flavor {
         let engine = engine_crate_path(flavor);
         quote! {
-            fn __uniffi_local_error(error: ::uniffi::async_runtime::LocalError) -> #engine::BridgeErrorDescriptor {
+            fn __uniffi_local_error(error: ::uniffi::deps::LocalError) -> #engine::BridgeErrorDescriptor {
                 #name
                 #engine::BridgeErrorDescriptor {
                     domain: #engine::ErrorDomain::Backend,
@@ -58,7 +58,7 @@ pub(super) fn local_error_helper(flavor: Option<NativeFlavor>) -> TokenStream {
         }
     } else {
         quote! {
-            fn __uniffi_local_error(error: ::uniffi::async_runtime::LocalError) -> JsValue {
+            fn __uniffi_local_error(error: ::uniffi::deps::LocalError) -> JsValue {
                 #name
                 let value = js_sys::Error::new(&error.to_string());
                 value.set_name(&name);
@@ -89,7 +89,7 @@ pub(super) fn registry(managed_calls: bool) -> TokenStream {
         quote! {
             struct __UniffiCallLease {
                 id: u64,
-                context: ::uniffi::async_runtime::CallContext,
+                context: ::uniffi::deps::CallContext,
             }
             impl Drop for __UniffiCallLease {
                 fn drop(&mut self) {
@@ -99,7 +99,7 @@ pub(super) fn registry(managed_calls: bool) -> TokenStream {
             }
             fn __uniffi_start_call(id: f64) -> __UniffiCallLease {
                 let id = __uniffi_call_key(id);
-                let context = ::uniffi::async_runtime::CallContext::new(Default::default());
+                let context = ::uniffi::deps::CallContext::new(Default::default());
                 let cancelled = __uniffi_with_calls(|calls| {
                     use ::std::collections::hash_map::Entry;
                     match calls.calls.entry(id) {
@@ -123,7 +123,7 @@ pub(super) fn registry(managed_calls: bool) -> TokenStream {
             next: u64,
             // None is a cancellation received before the first business poll.
             // It lives only until that call starts or JS observes its settlement.
-            calls: ::std::collections::HashMap<u64, Option<::uniffi::async_runtime::CallContext>>,
+            calls: ::std::collections::HashMap<u64, Option<::uniffi::deps::CallContext>>,
         }
         #[cfg(not(target_arch = "wasm32"))]
         fn __uniffi_with_calls<T>(f: impl FnOnce(&mut __UniffiCalls) -> T) -> T {
@@ -178,7 +178,7 @@ pub(super) fn native_helpers(flavor: NativeFlavor, managed_calls: bool) -> Token
     quote! {
         #registry
         fn __uniffi_call_error(error: #engine::BridgeErrorDescriptor) -> #engine::BridgeErrorDescriptor { error }
-        fn __uniffi_cancelled_error(_: ::uniffi::async_runtime::Cancelled) -> #engine::BridgeErrorDescriptor {
+        fn __uniffi_cancelled_error(_: ::uniffi::deps::Cancelled) -> #engine::BridgeErrorDescriptor {
             #engine::BridgeErrorDescriptor {
                 domain: #engine::ErrorDomain::Backend,
                 error_name: "UniffiCancelled".to_owned(),

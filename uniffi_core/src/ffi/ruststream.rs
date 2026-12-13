@@ -221,7 +221,7 @@ fn with_registry<T: 'static, E: 'static, R>(
 }
 
 #[cfg(feature = "async-runtime")]
-use crate::async_runtime::{
+use rust_runtime::{
     current_context, BoxFuture, CallContext, CancellationToken, CleanupFailed, Run, TaskError,
 };
 
@@ -252,10 +252,20 @@ thread_local! {
 // A Stream<Item = Result<T,E>> cannot manufacture a business E for an owner
 // failure. The scoped driver carries that framework terminal out of band.
 #[cfg(feature = "async-runtime")]
-pub(crate) fn local_stream_stopped(error: TaskError) {
-    if ACTIVE_STREAM.with(|slot| slot.get().is_some()) {
-        STREAM_POLL_FAILURE.with(|slot| slot.set(Some(error)));
-    }
+#[doc(hidden)]
+pub fn ffi_local_stream<S, T, E>(
+    stream: S,
+) -> Result<rust_runtime::BoxStream<'static, Result<T, E>>, rust_runtime::LocalError>
+where
+    S: Stream<Item = Result<T, E>> + 'static,
+    T: rust_runtime::SendOutsideWasm + 'static,
+    E: rust_runtime::SendOutsideWasm + 'static,
+{
+    rust_runtime::local_stream(stream, |error| {
+        if ACTIVE_STREAM.with(|slot| slot.get().is_some()) {
+            STREAM_POLL_FAILURE.with(|slot| slot.set(Some(error)));
+        }
+    })
 }
 #[cfg(feature = "async-runtime")]
 struct StreamScope(Option<u64>, Option<TaskError>);

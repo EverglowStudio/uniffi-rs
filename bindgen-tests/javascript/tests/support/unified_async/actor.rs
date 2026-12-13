@@ -1,12 +1,12 @@
 //! Business ledger facade over public Rust actor APIs; no actor protocol is exported.
 use crate::{gate, open_gate, update};
+use rust_runtime::{
+    actor::*, current_context, defer_local_cleanup, sleep, BoxFuture, LocalBoxFuture, LocalExecutor,
+};
 use std::future::Future;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Mutex;
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
-use uniffi::async_runtime::{
-    actor::*, current_context, defer_local_cleanup, sleep, BoxFuture, LocalBoxFuture, LocalExecutor,
-};
 
 #[derive(Clone, Debug, uniffi::Error)]
 pub enum ActorFixtureError {

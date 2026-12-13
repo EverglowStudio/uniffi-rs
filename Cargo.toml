@@ -102,4 +102,5 @@ members = [
 resolver = "2"
 
 [workspace.dependencies]
+rust-runtime = { path = "../rust-runtime" }
 uniffi = { path = "./uniffi", version = "0.32" }

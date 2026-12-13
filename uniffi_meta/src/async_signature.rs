@@ -116,7 +116,7 @@ pub fn validate_foreign_async_bounds(sig: &Signature, wasm: bool) -> syn::Result
                     {
                         Some("foreign Future/Stream implementations do not support Sync bounds")
                     } else if self.wasm && segment.ident == "Send" {
-                        Some("foreign Future/Stream implementations on wasm do not support explicit Send; use SendOutsideWasm or uniffi::async_runtime::BoxFuture/BoxStream")
+                        Some("foreign Future/Stream implementations on wasm do not support explicit Send; use SendOutsideWasm or rust_runtime::BoxFuture/BoxStream")
                     } else {
                         None
                     };
@@ -655,13 +655,13 @@ mod tests {
             "fn run(&self) -> Pin<Box<dyn Future<Output = u32> + std::marker::Send + 'static>>",
             "async fn run(&self) -> impl Stream<Item = u32> + Send",
             "fn run(&self) -> impl Future<Output = Result<Pin<Box<dyn Stream<Item = u32> + Send>>, Error>>",
-            "fn run(&self) -> uniffi::async_runtime::BoxFuture<'static, Result<impl Stream<Item = u32> + Send, Error>>",
+            "fn run(&self) -> rust_runtime::BoxFuture<'static, Result<impl Stream<Item = u32> + Send, Error>>",
         ] {
             let sig: Signature = syn::parse_str(source).unwrap();
             validate_foreign_async_bounds(&sig, false).unwrap();
             let err = validate_foreign_async_bounds(&sig, true).unwrap_err();
             assert!(err.to_string().contains("explicit Send"));
-            assert!(err.to_string().contains("SendOutsideWasm or uniffi::async_runtime::BoxFuture/BoxStream"));
+            assert!(err.to_string().contains("SendOutsideWasm or rust_runtime::BoxFuture/BoxStream"));
         }
     }
 
@@ -669,9 +669,9 @@ mod tests {
     fn foreign_async_portable_markers_and_aliases_are_not_inferred_or_rewritten() {
         for source in [
             "fn run(&self) -> impl Future<Output = u32> + SendOutsideWasm",
-            "fn run(&self) -> impl Stream<Item = u32> + uniffi::async_runtime::SendOutsideWasm",
-            "fn run(&self) -> uniffi::async_runtime::BoxFuture<'static, u32>",
-            "fn run(&self) -> uniffi::async_runtime::BoxStream<'static, u32>",
+            "fn run(&self) -> impl Stream<Item = u32> + rust_runtime::SendOutsideWasm",
+            "fn run(&self) -> rust_runtime::BoxFuture<'static, u32>",
+            "fn run(&self) -> rust_runtime::BoxStream<'static, u32>",
             "fn run(&self) -> BoxFuture<'static, Result<BoxStream<'static, u32>, Error>>",
             "fn run(&self) -> LocalBoxFuture<'static, LocalBoxStream<'static, u32>>",
         ] {
@@ -684,7 +684,7 @@ mod tests {
         }
         for source in [
             "fn run(&self) -> impl Future<Output = u32> + SendOutsideWasm + SyncOutsideWasm",
-            "fn run(&self) -> BoxFuture<'static, impl Stream<Item = u32> + uniffi::async_runtime::SyncOutsideWasm>",
+            "fn run(&self) -> BoxFuture<'static, impl Stream<Item = u32> + rust_runtime::SyncOutsideWasm>",
         ] {
             let sig: Signature = syn::parse_str(source).unwrap();
             let original = sig.clone();

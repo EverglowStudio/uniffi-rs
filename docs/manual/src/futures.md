@@ -12,19 +12,29 @@ We've also [documentation on the internals of how this works](internals/async-ov
 
 ## Shared Rust async runtime
 
-This fork enables `uniffi/async-runtime` by default. It provides task spawning,
-local executors, cancellation contexts, timers and demand-driven streams through
-`uniffi::async_runtime`. The `macro-scaffolding` feature also enables this runtime,
-so generated calls and stream close acknowledgements work with
-`default-features = false`. Backends that generate their own scaffolding must
-enable `async-runtime`; the Kotlin JNI runtime already does so.
-The lower-level `uniffi_core` crate can still be built without the runtime.
+This fork uses the sibling `rust-runtime` crate for task spawning, local
+executors, cancellation contexts, timers and local stream ownership.
+`uniffi/async-runtime` connects the FFI call and stream drivers to that crate.
+It is enabled by default and by `macro-scaffolding`. Backends with their own
+scaffolding must enable it too, as the Kotlin JNI runtime does. The lower-level
+`uniffi_core` crate can still be built without this integration.
+
+Keep the two checkouts side by side. If your application also uses the Rust
+runtime directly, point it to the same checkout. Each copy of the runtime has
+its own thread-local storage for `rust_runtime::current_context()`. For a third
+sibling application, add these dependencies to its Cargo manifest.
+
+```toml
+[dependencies]
+uniffi = { path = "../uniffi-rs/uniffi" }
+rust-runtime = { path = "../rust-runtime" }
+```
 
 Free functions and inherent methods keep their original Rust signatures. The
 exported result is obtained from one `async fn` or one explicitly returned Future:
 
 ```rust
-use uniffi::async_runtime::{BoxFuture, BoxStream};
+use rust_runtime::{BoxFuture, BoxStream};
 
 #[uniffi::export]
 pub fn next_value(value: u32) -> BoxFuture<'static, u32> {
@@ -45,7 +55,7 @@ recognizes these common names; it does not resolve arbitrary user-defined aliase
 The selected execution boundary must satisfy the actual Rust bounds. Native
 shared execution requires `Send`, but never requires the Future to be `Sync`.
 
-`uniffi::async_runtime::BoxFuture` and `BoxStream` include `Send` on native
+`rust_runtime::BoxFuture` and `BoxStream` include `Send` on native
 platforms and omit it on WASM. Use `SendOutsideWasm` and `SyncOutsideWasm` for
 portable native-only bounds. WASM tasks and streams remain in their Window or
 Dedicated Worker instance; these markers do not transfer a JS value between
@@ -60,16 +70,16 @@ dropping a `Pin<&mut Run<_>>` reference alone does not destroy the call.
 
 ### Submitting tasks and observing cleanup
 
-Use `async_runtime::spawn` directly in a synchronous callback or destructor.
+Use `rust_runtime::spawn` directly in a synchronous callback or destructor.
 It borrows the current Tokio runtime, which its owner must keep driving. On
 a foreign thread without Tokio it enters a shared, lazily started runtime.
 With the `tokio` feature this is the same runtime used by generated Tokio calls.
-Use `enter_runtime(|| ...)` when a synchronous library constructor needs a
+Use `rust_runtime::enter_runtime(|| ...)` when a synchronous library constructor needs a
 Tokio context. The scope ends when the closure returns. On WASM it executes
 inline and `spawn` submits work to the current JavaScript event loop.
-For a borrowed future, `with_runtime(future).await` applies the generated
-stream runtime scope through polling and cancellation without spawning a
-task. This enters Tokio on native builds with the `tokio` feature.
+For a borrowed future, `rust_runtime::with_runtime(future).await` enters
+Tokio for polling and destruction on native targets without spawning a task.
+On WASM the future runs directly in the current instance.
 
 `token.drop_guard()` requests cancellation on drop. Calling `guard.disarm()`
 returns the token without cancelling it. Neither operation waits for cleanup.
@@ -134,41 +144,10 @@ copied probe id and can outlive the object.
 
 ### Local objects
 
-A `LocalExecutor` runs native `!Send` state and futures on their owning thread.
-Create the value there and pass its `LocalObject<T>` proxy across threads:
-
-```rust
-use std::cell::Cell;
-use uniffi::async_runtime::LocalExecutor;
-
-# async fn example() -> Result<(), uniffi::async_runtime::LocalError> {
-let executor = LocalExecutor::new(8)?;
-let counter = executor.create(|| async { Cell::new(0u32) }).await?;
-let value = counter.call(|counter| Box::pin(async move {
-    counter.set(counter.get() + 1);
-    counter.get()
-})).await?;
-assert_eq!(value, 1);
-counter.close().await?;
-executor.close().await?;
-# Ok(())
-# }
-```
-
-Owner affinity does not serialize whole methods: local calls can interleave at
-await points and reenter through another proxy. Keep the executor alive until
-all local objects and their streams have closed. Use an actor when a handler
-must hold exclusive state across awaits.
-
-On native targets, `LocalExecutor::new` owns a Tokio runtime. An application
-that already runs Tokio can instead call
-`LocalExecutor::with_runtime(8, tokio::runtime::Handle::current())?` to reuse
-its I/O and timer driver. The local state still lives on a dedicated owner
-thread. Keep the supplied runtime alive and driving until `executor.close()`
-finishes; a handle alone does not drive a current-thread runtime, so that
-runtime must be running `Runtime::block_on` on another thread. Closing the
-executor does not shut down the supplied runtime. WASM uses its current
-JavaScript event loop.
+Create thread-affine state on a `rust_runtime::LocalExecutor` and return its
+`Arc<rust_runtime::LocalObject<T>>` proxy to the binding. Keep the owner alive
+until all local objects and their streams have closed. Calls can interleave at
+await points. Use an actor when a handler must hold exclusive state across awaits.
 
 For bindings, mark the body with `#[uniffi(local)]` on a derived Object and
 its methods with `#[uniffi::export(local)]`. Methods become asynchronous owner
@@ -194,66 +173,11 @@ data fields.
 
 ### Actors
 
-Actors are Rust implementation details behind exported business methods. Keep
-`ActorRef` and `ActorOwner` in the service; export methods that await `ask`, return
-ordinary records/results, or return streams. Do not serialize actor addresses or
-place them in exported records.
-
-```rust
-use uniffi::async_runtime::{actor, BoxFuture};
-use actor::{Actor, ActorContext, Handler, Message};
-
-struct Counter(u32);
-impl Actor for Counter {}
-struct Add(u32);
-impl Message for Add { type Reply = u32; }
-impl Handler<Add> for Counter {
-    type Future<'a> = BoxFuture<'a, u32>;
-    fn handle<'a>(&'a mut self, message: Add, _context: ActorContext) -> Self::Future<'a> {
-        Box::pin(async move { self.0 += message.0; self.0 })
-    }
-}
-
-# async fn example() -> Result<(), actor::ActorError> {
-let (owner, address) = actor::start(Counter(0), 8)?;
-address.send(Add(1)).await?; // Bounded admission, not handler completion.
-assert_eq!(address.ask(Add(2)).await?, 3);
-owner.drain_and_close().await?;
-# Ok(())
-# }
-```
-
-Handlers run one at a time, retaining exclusive access across awaits. `send` (or
-`tell`) waits for bounded admission; `try_send` returns `Full(message)` or
-`Closed(message)` without waiting. `ask` is lazy and must be awaited; it returns
-`Result<Message::Reply, ActorError>` after the request's cleanup. Put business
-errors in `Message::Reply`, separately from framework failures.
-
-Request cancellation is cooperative. A running handler must observe its
-`ActorContext` token (`is_cancelled`, `cancelled`, or `cancellation_token`) and
-restore its invariants before returning. Its `current_context()` is a cleanup
-scope, not the request cancellation signal. Do not await another message to the
-same actor from inside its handler. For background work, use
-`ActorContext::spawn`/`spawn_local` and send a completion message through the
-provided `ManagedContext`.
-
-Keep the owner independently of cloned addresses. `owner.close().await` requests
-cancellation and waits for handlers, queued-message release, managed work and
-cleanup; `drain_and_close().await` stops new admission and drains accepted work.
-Dropping the last owner requests close but does not synchronously confirm it.
-`actor::start` uses the current native runtime (or current WASM instance).
-For native `!Send` state, use `actor::start_local(&executor, factory, capacity)`;
-construct that state inside the factory, retain the `LocalExecutor`, await actor
-close, and only then call `executor.close().await`. Native Send actors and their
-handler futures require `Send`, not `Sync`.
-
-When one actor owns the entire executor lifetime, pass the executor by value to
-`actor::start_owned_local(executor, factory, capacity)`. Its existing observer
-requests executor shutdown after actor cleanup completes. The returned owner's
-`close`, `drain_and_close` and `wait` include executor cleanup; executor clones do
-not keep it running after the actor stops. Dropping a pending close waiter or the
-last owner transfers both completion boundaries to the current `CallContext`.
-Wait from outside that executor, since its closure includes its own tasks.
+Keep `rust_runtime::actor::ActorRef` and `ActorOwner` in the Rust service.
+Export methods that await a request and return ordinary records, results or
+streams. Actor addresses stay private to Rust. A cancelled FFI call requests
+cancellation of its pending actor request. Running handlers must observe their
+`ActorContext` cancellation token and restore their invariants before returning.
 
 ## Calling the same Rust API from each binding
 

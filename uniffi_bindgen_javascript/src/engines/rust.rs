@@ -658,7 +658,7 @@ fn object_core_type(package: &NormalizedPackage, type_id: uniffi_js_abi::TypeId)
             kind: uniffi_js_engine_schema::RustObjectKind::LocalStruct,
         }
     ) {
-        Ok(syn::parse_quote!(std::sync::Arc<::uniffi::async_runtime::LocalObject<#path>>))
+        Ok(syn::parse_quote!(std::sync::Arc<::uniffi::deps::LocalObject<#path>>))
     } else if trait_object {
         Ok(syn::parse_quote!(std::sync::Arc<dyn #path>))
     } else {
@@ -5187,7 +5187,7 @@ fn render_native_operation_wrappers(
                             ::uniffi::rust_stream_next_async::<#item_ty, #error_ty>(&#registry, #receiver_name)
                                 .await.map_err(|error| {
                                     if error.error.is::<::uniffi::StreamCancelled>() {
-                                        __uniffi_cancelled_error(::uniffi::async_runtime::Cancelled)
+                                        __uniffi_cancelled_error(::uniffi::deps::Cancelled)
                                     } else { #descriptor::backend(format!("output stream next failed: {error:?}")) }
                                 })
                         }
@@ -5404,7 +5404,7 @@ fn render_native_operation_wrappers(
             return_type
         };
         let return_type: Type = if async_calls::local_method(operation) {
-            syn::parse_quote!(::std::result::Result<#return_type, ::uniffi::async_runtime::LocalError>)
+            syn::parse_quote!(::std::result::Result<#return_type, ::uniffi::deps::LocalError>)
         } else {
             return_type
         };
@@ -8187,7 +8187,7 @@ mod tests {
         ));
         assert_eq!(
             compact_local(object_core_type(&package, named.id).unwrap()),
-            "std::sync::Arc<::uniffi::async_runtime::LocalObject<local_bridge::r#BusinessCounter>>"
+            "std::sync::Arc<::uniffi::deps::LocalObject<local_bridge::r#BusinessCounter>>"
         );
         for engine in package.rust.engines.values() {
             for operation in &engine.operations {

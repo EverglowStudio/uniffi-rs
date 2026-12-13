@@ -196,13 +196,14 @@ publish = false
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+rust-runtime = {{ path = {:?} }}
 uniffi = {{ path = {:?}, features = ["async-runtime", "tokio", "default-async-runtime-tokio", "wasm-unstable-single-threaded"] }}
 futures-util = "0.3"
 async-trait = "0.1"
 
 [workspace]
 resolver = "3"
-"#, workspace_root().join("uniffi").as_str())).unwrap();
+"#, workspace_root().join("../rust-runtime").as_str(), workspace_root().join("uniffi").as_str())).unwrap();
     fs::write(
         crate_dir.join("src/lib.rs"),
         include_str!("support/unified_async/fixture.rs"),

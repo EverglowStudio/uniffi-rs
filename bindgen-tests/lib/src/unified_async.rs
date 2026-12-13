@@ -1,6 +1,9 @@
 //! Shared native-language async contract fixture. Enabled only by this round's
 //! Swift/JNA/JNI tests; deferred language backends do not receive these types.
 
+use rust_runtime::{
+    current_context, BoxFuture, CancellationToken, LocalExecutor, LocalObject, SendOutsideWasm,
+};
 use std::{
     cell::Cell,
     convert::Infallible,
@@ -14,9 +17,6 @@ use std::{
     thread::ThreadId,
 };
 use uniffi::{
-    async_runtime::{
-        current_context, BoxFuture, CancellationToken, LocalExecutor, LocalObject, SendOutsideWasm,
-    },
     deps::{
         futures_core::Stream,
         futures_util::{stream, StreamExt},
@@ -366,7 +366,7 @@ impl UnifiedService {
 }
 
 #[uniffi::export(rust, foreign)]
-pub trait UnifiedHost: SendOutsideWasm + uniffi::async_runtime::SyncOutsideWasm {
+pub trait UnifiedHost: SendOutsideWasm + rust_runtime::SyncOutsideWasm {
     async fn value(&self, value: u32) -> u32;
     fn boxed(&self, value: u32) -> BoxFuture<'_, u32>;
     fn values(&self, count: u32) -> UniFfiStream<u32, UnifiedError>;
@@ -525,7 +525,7 @@ impl Drop for LocalDrop {
         let tracker = self.tracker.clone();
         let cleanup = self.cleanup.clone();
         let local = std::rc::Rc::new(Cell::new(false));
-        uniffi::async_runtime::defer_local_cleanup(async move {
+        rust_runtime::defer_local_cleanup(async move {
             cleanup.wait().await;
             assert_eq!(owner, std::thread::current().id());
             local.set(true);

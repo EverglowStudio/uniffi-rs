@@ -1,5 +1,6 @@
 #![cfg(feature = "async-runtime")]
 
+use rust_runtime::{BoxFuture, LocalExecutor, LocalObject};
 use std::{
     cell::Cell,
     fmt,
@@ -9,12 +10,9 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use uniffi::{
-    async_runtime::{BoxFuture, LocalExecutor, LocalObject},
-    deps::{
-        futures_core::Stream,
-        futures_util::{stream, StreamExt},
-    },
+use uniffi::deps::{
+    futures_core::Stream,
+    futures_util::{stream, StreamExt},
 };
 
 #[derive(Debug, PartialEq, uniffi::Error)]
@@ -353,6 +351,24 @@ fn complete<T: uniffi::FfiDefault>(future: uniffi::Handle) -> (T, uniffi::RustCa
         uniffi::rust_future_free::<T>(future);
     }
     (value, status)
+}
+
+#[uniffi::export]
+pub async fn cancel_from_business_code() -> u32 {
+    // Read the context through the application's own dependency. A second
+    // runtime package would have a different thread-local context.
+    let context = rust_runtime::current_context().expect("live FFI call");
+    context.cancel();
+    7
+}
+
+#[test]
+#[cfg(all(feature = "macro-scaffolding", not(target_arch = "wasm32")))]
+fn generated_ffi_call_shares_the_business_cancellation_context() {
+    assert!(rust_runtime::current_context().is_none());
+    let (_, status) = complete::<u32>(uniffi_uniffi_fn_func_cancel_from_business_code());
+    assert_eq!(status.code, uniffi::RustCallStatusCode::Cancelled);
+    assert!(rust_runtime::current_context().is_none());
 }
 
 #[test]

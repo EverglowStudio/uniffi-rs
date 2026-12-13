@@ -73,7 +73,7 @@ impl Drop for ReceiverDrop {
     fn drop(&mut self) {
         self.0.dropped.store(true, Ordering::SeqCst);
         let state = self.0.clone();
-        uniffi::async_runtime::current_context()
+        rust_runtime::current_context()
             .unwrap()
             .defer_cleanup(std::future::poll_fn(move |cx| {
                 *state.waker.lock().unwrap() = Some(cx.waker().clone());

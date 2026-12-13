@@ -2,6 +2,11 @@
 
 UniFFI is a toolkit for building cross-platform software components in Rust.
 
+This fork expects a sibling `rust-runtime` checkout next to `uniffi-rs`.
+Use that same checkout for applications that depend directly on the runtime
+so FFI calls and business code share cancellation and cleanup. See the
+[async integration guide](docs/manual/src/futures.md).
+
 For the impatient, see [**the UniFFI user guide**](https://mozilla.github.io/uniffi-rs/)
 or [**the UniFFI examples**](https://github.com/mozilla/uniffi-rs/tree/main/examples#example-uniffi-components).
 

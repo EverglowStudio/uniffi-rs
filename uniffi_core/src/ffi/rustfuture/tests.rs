@@ -453,7 +453,7 @@ mod consuming {
 #[cfg(feature = "async-runtime")]
 mod lifecycle {
     use super::*;
-    use crate::async_runtime::current_context;
+    use rust_runtime::current_context;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CleanupGuard {
@@ -636,7 +636,7 @@ mod lifecycle {
 
     #[test]
     fn consuming_terminal_keeps_callers_registered_cleanup() {
-        use crate::async_runtime::{CallContext, CancellationToken};
+        use rust_runtime::{CallContext, CancellationToken};
 
         let (resource, gate) = guard();
         let dropped = resource.dropped.clone();
@@ -746,7 +746,7 @@ mod lifecycle {
 
     #[test]
     fn nested_free_waits_for_unpolled_captures_and_undelivered_output_cleanup() {
-        use crate::async_runtime::{CallContext, CancellationToken};
+        use rust_runtime::{CallContext, CancellationToken};
 
         for poll_before_free in [false, true] {
             let (resource, gate) = guard();

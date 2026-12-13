@@ -10,6 +10,7 @@ edition = "2021"
 keywords = ["ffi", "bindgen"]
 
 [dependencies]
+rust-runtime.workspace = true
 anyhow = "1"
 jni-sys = "0.4.1"
 simd_cesu8 = "1.1.1"

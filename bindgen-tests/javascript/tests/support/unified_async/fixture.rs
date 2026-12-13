@@ -5,6 +5,7 @@ pub mod local;
 pub mod actor;
 pub mod declarations;
 
+use rust_runtime::{current_context, sleep, spawn, timeout, TaskError};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::future::{pending, poll_fn, Future};
@@ -12,7 +13,6 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
-use uniffi::async_runtime::{current_context, sleep, spawn, timeout, TaskError};
 use uniffi::deps::futures_core::Stream;
 
 #[derive(Clone, Default, Debug, uniffi::Record)]

@@ -175,7 +175,7 @@ fn __uniffi_lower_mutable_bytes(value: JsValue) -> Result<(UniffiMutableView, Ve
 
 fn write_async_helpers(source: &mut String, needs_host: bool) {
     source.push_str(r#"
-fn __uniffi_cancelled_error(_: ::uniffi::async_runtime::Cancelled) -> JsValue {
+fn __uniffi_cancelled_error(_: ::uniffi::deps::Cancelled) -> JsValue {
     let error = js_sys::Error::new("call cancelled");
     error.set_name("UniffiCancelled");
     js_sys::Reflect::set(&error, &JsValue::from_str("errorName"), &JsValue::from_str("UniffiCancelled"))
@@ -3728,9 +3728,9 @@ namespace error_values {
             }
         }
         let helpers = compact(syn::parse_file(&render_named_helpers(&package).unwrap()).unwrap());
-        assert!(helpers.contains(
-            "Arc<::uniffi::async_runtime::LocalObject<local_bridge::r#BusinessCounter>>"
-        ));
+        assert!(
+            helpers.contains("Arc<::uniffi::deps::LocalObject<local_bridge::r#BusinessCounter>>")
+        );
         // Never offer a coercion from the !Send business body to a registry carrier.
         assert!(!helpers.contains("forlocal_bridge::r#BusinessCounter{"));
         let errors = compact(super::super::async_calls::local_error_helper(None));

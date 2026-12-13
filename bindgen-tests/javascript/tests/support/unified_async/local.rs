@@ -1,6 +1,6 @@
 //! Same thread-affine business object on native and WASM, through generated bindings.
+use rust_runtime::{defer_local_cleanup, sleep, LocalExecutor, LocalObject};
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
-use uniffi::async_runtime::{defer_local_cleanup, sleep, LocalExecutor, LocalObject};
 
 use crate::{gate, update, FixtureError};
 
@@ -46,7 +46,7 @@ impl LocalComponent {
         id: u32,
     ) -> Arc<LocalObject<LocalCounter>> {
         let counter = LocalCounter::new(self, id, 0).await;
-        uniffi::async_runtime::current_context()
+        rust_runtime::current_context()
             .expect("FFI call context")
             .cancel();
         counter
@@ -170,9 +170,7 @@ impl LocalCounter {
 }
 
 #[uniffi::export(rust, foreign)]
-pub trait LocalVisitor:
-    uniffi::async_runtime::SendOutsideWasm + uniffi::async_runtime::SyncOutsideWasm
-{
+pub trait LocalVisitor: rust_runtime::SendOutsideWasm + rust_runtime::SyncOutsideWasm {
     async fn visit(&self) -> u32;
 }
 
@@ -276,7 +274,7 @@ impl LocalCounter {
         id: u32,
     ) -> impl uniffi::deps::futures_core::Stream<Item = Option<u32>> + 'static {
         let stream = self.raw_stream(id, false);
-        uniffi::async_runtime::current_context()
+        rust_runtime::current_context()
             .expect("local factory context")
             .cancel();
         stream

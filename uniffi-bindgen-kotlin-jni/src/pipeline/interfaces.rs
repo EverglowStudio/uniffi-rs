@@ -101,7 +101,7 @@ impl Class {
     pub fn inner_type_name(&self) -> String {
         let name = format!("{}::{}", self.module_path, self.name_rs());
         if self.imp.is_local() {
-            format!("uniffi::async_runtime::LocalObject<{name}>")
+            format!("uniffi::deps::LocalObject<{name}>")
         } else {
             name
         }

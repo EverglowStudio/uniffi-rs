@@ -6,7 +6,7 @@ use core::convert::Infallible as Never;
 use futures::stream::{Stream, BoxStream, LocalBoxStream};
 use futures::future::{BoxFuture, LocalBoxFuture};
 use uniffi::{UniFfiStream, UniFfiInputStream};
-use uniffi::async_runtime::LocalObject;
+use rust_runtime::LocalObject;
 
 #[derive(uniffi::Error)]
 pub enum FactoryError { Failed }

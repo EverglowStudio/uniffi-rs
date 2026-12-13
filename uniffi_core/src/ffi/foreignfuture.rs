@@ -141,7 +141,7 @@ impl<FfiType: UniffiCompatibleStreamValue> Drop for ForeignCallGuard<FfiType> {
         drop(self.dropped.take());
         if let Some(receiver) = self.receiver.take() {
             #[cfg(feature = "async-runtime")]
-            if let Some(context) = crate::async_runtime::current_context() {
+            if let Some(context) = rust_runtime::current_context() {
                 context
                     .defer_cleanup(async move {
                         receiver.await.discard();
@@ -349,7 +349,7 @@ mod test {
     #[cfg(feature = "async-runtime")]
     #[test]
     fn cancelled_call_waits_for_foreign_completion_acknowledgement() {
-        use crate::async_runtime::{CallContext, CancellationToken, Cancelled};
+        use rust_runtime::{CallContext, CancellationToken, Cancelled};
         let mut host = MockForeignFuture::new();
         let context = CallContext::new(CancellationToken::new());
         let mut call = Box::pin(context.run(host.rust_future.take().unwrap()));
@@ -372,7 +372,7 @@ mod test {
     #[cfg(feature = "async-runtime")]
     #[test]
     fn cancelled_call_discards_late_success_after_host_acknowledgement() {
-        use crate::async_runtime::{CallContext, CancellationToken, Cancelled};
+        use rust_runtime::{CallContext, CancellationToken, Cancelled};
         let mut host = MockForeignFuture::new();
         let context = CallContext::new(CancellationToken::new());
         let mut call = Box::pin(context.run(host.rust_future.take().unwrap()));

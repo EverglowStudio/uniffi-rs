@@ -4,6 +4,7 @@
     not(target_arch = "wasm32")
 ))]
 
+use rust_runtime::{CallContext, CancellationToken, Cancelled};
 use std::{
     convert::Infallible,
     future::Future,
@@ -15,7 +16,6 @@ use std::{
     task::{Context, Poll, Waker},
 };
 use uniffi::{
-    async_runtime::{CallContext, CancellationToken, Cancelled},
     ForeignFutureCallback, ForeignFutureDroppedCallbackStruct, ForeignFutureResult,
     ForeignInputStreamCloseFuture, ForeignInputStreamNextFuture, ForeignInputStreamOps, Handle,
     LiftReturn, LowerReturn, RustCallStatus, UniFfiInputStream, UniFfiStream,

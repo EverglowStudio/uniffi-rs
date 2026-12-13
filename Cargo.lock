@@ -218,9 +218,9 @@ dependencies = [
 
 [[package]]
 name = "async-compat"
-version = "0.2.1"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b48b4ff0c2026db683dea961cd8ea874737f56cffca86fa84415eaddc51c00d"
+checksum = "3293517e7da05b02ea72ba703bf2acc2906a53b2addf2c08fb65de7a90530891"
 dependencies = [
  "futures-core",
  "futures-io",
@@ -1761,6 +1761,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5ea92a5b6195c6ef2a0295ea818b312502c6fc94dde986c5553242e18fd4ce2"
 
 [[package]]
+name = "rust-runtime"
+version = "0.1.0"
+dependencies = [
+ "async-compat",
+ "futures-channel",
+ "futures-core",
+ "futures-util",
+ "gloo-timers",
+ "parking_lot",
+ "pin-project-lite",
+ "tokio",
+ "wasm-bindgen-futures",
+ "web-time",
+]
+
+[[package]]
 name = "rustc-demangle"
 version = "0.1.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2239,6 +2255,7 @@ dependencies = [
  "flate2",
  "goblin",
  "libc",
+ "rust-runtime",
  "serde_json",
  "tar",
  "tempfile",
@@ -2286,6 +2303,7 @@ version = "0.31.1"
 dependencies = [
  "anyhow",
  "jni-sys",
+ "rust-runtime",
  "simd_cesu8",
  "tokio",
  "uniffi",
@@ -2296,6 +2314,7 @@ name = "uniffi-bindgen-kotlin-jni-tests"
 version = "0.31.0"
 dependencies = [
  "camino",
+ "rust-runtime",
  "uniffi-bindgen-kotlin-jni",
  "uniffi-bindgen-kotlin-jni-runtime",
  "uniffi-bindgen-tests",
@@ -2310,6 +2329,7 @@ dependencies = [
  "async-trait",
  "camino",
  "glob",
+ "rust-runtime",
  "thiserror",
  "tokio",
  "uniffi",
@@ -2692,6 +2712,7 @@ dependencies = [
 name = "uniffi-fixture-metadata"
 version = "0.1.0"
 dependencies = [
+ "rust-runtime",
  "thiserror",
  "uniffi",
  "uniffi_core",
@@ -2977,17 +2998,14 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures",
- "futures-channel",
  "futures-core",
  "futures-util",
- "gloo-timers",
  "once_cell",
- "parking_lot",
  "pin-project-lite",
+ "rust-runtime",
  "static_assertions",
  "tokio",
  "wasm-bindgen-futures",
- "web-time",
 ]
 
 [[package]]

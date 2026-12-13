@@ -4,6 +4,7 @@
     not(target_arch = "wasm32")
 ))]
 
+use rust_runtime::{current_context, CallContext, CancellationToken};
 use std::{
     future::{pending, Future},
     sync::{
@@ -14,7 +15,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use uniffi::async_runtime::{current_context, CallContext, CancellationToken};
 
 uniffi::setup_scaffolding!();
 
@@ -129,6 +129,17 @@ fn callable_adapters_preserve_explicit_and_default_selection() {
         !in_runtime(),
         "the adapter must restore the caller's context"
     );
+}
+
+#[test]
+fn generated_tokio_calls_and_foreign_submissions_share_the_same_driver() {
+    assert!(!in_runtime());
+    let submitted = rust_runtime::spawn(async { thread::current().id() });
+    let generated = drive(uniffi_uniffi_fn_func_adapter_explicit_runtime(async {
+        tokio::spawn(async { thread::current().id() }).await.unwrap()
+    }));
+    assert_eq!(drive(submitted.wait()).unwrap(), generated);
+    assert!(!in_runtime());
 }
 
 #[test]

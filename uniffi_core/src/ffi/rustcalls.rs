@@ -149,10 +149,10 @@ unsafe impl<UT, T: crate::LowerReturn<UT>> crate::LowerReturn<UT> for InternalCa
 }
 
 #[cfg(feature = "async-runtime")]
-impl From<crate::async_runtime::LocalError> for RustCallError {
-    fn from(error: crate::async_runtime::LocalError) -> Self {
+impl From<rust_runtime::LocalError> for RustCallError {
+    fn from(error: rust_runtime::LocalError) -> Self {
         match error {
-            crate::async_runtime::LocalError::Cancelled => Self::Cancelled,
+            rust_runtime::LocalError::Cancelled => Self::Cancelled,
             error => Self::InternalError(error.to_string()),
         }
     }

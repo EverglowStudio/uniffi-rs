@@ -225,7 +225,7 @@ impl<T: Send + 'static> Drop for UniffiKotlinCall<T> {
                     .warn_on_exception(env, "uniffiCancelCallback");
             });
         }
-        if let Some(context) = uniffi::async_runtime::current_context() {
+        if let Some(context) = uniffi::deps::current_context() {
             context.defer_cleanup(async move {
                 if let Some(receiver) = receiver { drop(receiver.await); }
                 done.await;

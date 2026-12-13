@@ -2,8 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+use rust_runtime::{BoxFuture, BoxStream};
 use std::{convert::Infallible, sync::Arc};
-use uniffi::async_runtime::{BoxFuture, BoxStream};
 use uniffi::deps::{futures_core::Stream, futures_util::stream};
 use uniffi_meta::{read_metadata, Metadata, Type};
 
@@ -68,9 +68,7 @@ impl ShapeObject {
 }
 
 #[uniffi::export(with_foreign)]
-pub trait ShapeTrait:
-    uniffi::async_runtime::SendOutsideWasm + uniffi::async_runtime::SyncOutsideWasm
-{
+pub trait ShapeTrait: rust_runtime::SendOutsideWasm + rust_runtime::SyncOutsideWasm {
     fn value(&self) -> Result<u32, Infallible>;
     fn plain_items(&self) -> BoxStream<'static, u32>;
     fn result_items(&self) -> uniffi::UniFfiStream<u32, Infallible>;
