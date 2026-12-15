@@ -924,19 +924,19 @@ mod filters {
                 fully_qualified_type_label(inner_type, ci, config)?
             )),
             Type::Sequence { inner_type } => Ok(format!(
-                "List<{}>",
+                "kotlin.collections.List<{}>",
                 fully_qualified_type_label(inner_type, ci, config)?
             )),
             Type::Map {
                 key_type,
                 value_type,
             } => Ok(format!(
-                "Map<{}, {}>",
+                "kotlin.collections.Map<{}, {}>",
                 fully_qualified_type_label(key_type, ci, config)?,
                 fully_qualified_type_label(value_type, ci, config)?
             )),
             Type::Set { inner_type } => Ok(format!(
-                "Set<{}>",
+                "kotlin.collections.Set<{}>",
                 fully_qualified_type_label(inner_type, ci, config)?
             )),
             Type::Stream { item_type, .. } => Ok(format!(

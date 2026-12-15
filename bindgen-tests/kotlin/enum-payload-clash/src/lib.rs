@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Amount {
@@ -32,6 +32,26 @@ pub enum ComplexValue {
     NestedMap {
         nested_map: HashMap<String, Vec<Amount>>,
     },
+}
+
+// Kotlin declares each variant as a nested class. Its name must not shadow
+// the collection in its own payload, even inside another container.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum CollectionValue {
+    List {
+        values: Vec<Amount>,
+    },
+    Map {
+        entries: HashMap<String, Vec<Amount>>,
+    },
+    Set {
+        values: HashSet<String>,
+    },
+}
+
+#[uniffi::export]
+pub fn round_trip_collection(value: CollectionValue) -> CollectionValue {
+    value
 }
 
 #[uniffi::export]

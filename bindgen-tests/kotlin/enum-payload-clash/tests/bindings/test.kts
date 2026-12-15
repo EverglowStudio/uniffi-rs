@@ -58,3 +58,12 @@ when (nestedMap) {
     }
     else -> error("Expected NestedMap")
 }
+
+// All three variant names shadow Kotlin collection types in this scope.
+for (value in listOf(
+    CollectionValue.List(listOf(Amount(7UL))),
+    CollectionValue.Map(mapOf("left" to listOf(Amount(12UL)))),
+    CollectionValue.Set(setOf("a", "b"))
+)) {
+    check(roundTripCollection(value) == value)
+}
