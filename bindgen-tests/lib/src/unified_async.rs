@@ -292,6 +292,21 @@ pub fn unified_canonical_values(count: u32) -> UniFfiStream<u32, Infallible> {
     Box::pin(stream::iter((0..count).map(Ok)))
 }
 
+/// Deliver one value, then fail the subscription's cleanup even on early exit.
+#[uniffi::export]
+pub fn unified_failing_cleanup() -> UniFfiStream<u32, Infallible> {
+    Box::pin(stream::once(async {
+        current_context()
+            .unwrap()
+            .defer_cleanup(async {
+                // Exercise the runtime panic boundary without invoking the host panic hook.
+                std::panic::resume_unwind(Box::new("stream cleanup failed"));
+            })
+            .unwrap();
+        Ok(7)
+    }))
+}
+
 #[uniffi::export]
 pub async fn unified_values_factory(
     count: u32,

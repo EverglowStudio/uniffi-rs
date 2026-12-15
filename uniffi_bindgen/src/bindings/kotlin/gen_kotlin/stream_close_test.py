@@ -16,7 +16,6 @@ for name in ['HandleMap.kt','Async.kt','InputStreamRuntime.kt']:
     s = s.replace('{{ Type::String.borrow()|lower_fn }}','lowerString').replace('{{ ci.namespace()|class_name(ci) }}','Gate')
     parts.append(s)
 tests = helpers if a.runtime else helpers + Path(__file__).with_suffix('.kt').read_text()
-tests = tests.replace('uniffiRustCallAsync(', 'uniffiRustCallAsyncMock(')
 if a.completion:
     completion = Path(__file__).with_name('async_completion_test.kt').read_text()
     imports = '\n'.join(line for line in completion.splitlines() if line.startswith('import '))

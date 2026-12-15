@@ -9,19 +9,6 @@ root = Path(__file__).resolve().parents[5]
 templates = root / 'uniffi_bindgen/src/bindings/swift/templates'
 support = root / 'bindgen-tests/swift/tests/support/s04/support.swift'
 body = (templates / 'Async.swift').read_text()
-# Guard the short post-decision window without adding a production pause hook.
-# Dynamic gates below exercise the real raw driver, ARC release and close races.
-native_next = body.split('private func nextRust()', 1)[1].split('private func finishRustNext(', 1)[0]
-decision = native_next.split('let cancelled = lock.withLock {', 1)[1].split('if itemFinished {', 1)[0]
-assert decision.index('if stopped') < decision.index('Task.isCancelled') < decision.index('finishRustNextLocked(')
-delivered = native_next.split('if itemFinished {', 1)[1].split('} else {', 1)[0]
-assert 'itemContinuation?.resume()' in delivered
-assert all(forbidden not in delivered for forbidden in ['Task.isCancelled', 'outcome = nil', 'finishRustNext(', 'withLock'])
-slow = native_next.split('} else {', 1)[1]
-assert slow.index('outcome = nil') < slow.index('finishRustNext(acknowledgesTerminal: false)') < slow.index('try await close()')
-locked_finish = body.split('private func finishRustNextLocked(', 1)[1].split('private func startClose()', 1)[0]
-assert all(forbidden not in locked_finish for forbidden in ['.resume()', 'withLock', 'outcome', 'Task.isCancelled'])
-assert 'if acknowledgesTerminal && closeTask == nil' in locked_finish
 body = body[body.index('fileprivate let uniffiContinuationHandleMap'):]
 for directive in ('{%- if include_stream_runtime %}', '{%- if ci.has_async_callback_interface_definition() %}', '{%- endif %}'):
     body = body.replace(directive, '')

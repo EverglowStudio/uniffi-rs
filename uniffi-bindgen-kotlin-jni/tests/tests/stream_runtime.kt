@@ -15,6 +15,34 @@ private suspend fun <T> awaitMockRustFuture(
 ): T = uniffiAwaitRustFuture(future, poll, cancel,
     { handle -> try { complete(handle) } finally { free(handle) } }, free)
 
+private suspend fun streamScopeCases() = coroutineScope {
+    val cleanup = IllegalStateException("cleanup")
+    val values: Flow<Int> = RustStream({ StreamStep.Item(7) }, { throw cleanup }, {})
+    check(runCatching { values.use { it.first() } }.exceptionOrNull() === cleanup)
+    check(runCatching { values.close() }.exceptionOrNull() === cleanup)
+    check(runCatching { flowOf(1).use { error("accepted a host flow") } }.exceptionOrNull() is IllegalArgumentException)
+    val pending = RustStream({ StreamStep.Item(7) }, { throw cleanup }, {})
+    val page = launch(start = CoroutineStart.UNDISPATCHED) {
+        val error = runCatching { pending.use { it.collect { awaitCancellation() } } }.exceptionOrNull()
+        check(error is CancellationException && error.suppressed.single() === cleanup)
+    }
+    page.cancelAndJoin()
+    for (pullFails in listOf(false, true)) {
+        val primary = IllegalArgumentException("body or pull")
+        val stream = RustStream(
+            pull = { if (pullFails) throw primary else StreamStep.Item(7) },
+            release = { throw cleanup },
+            discard = {},
+        )
+        val error = runCatching { stream.use { it.collect { throw primary } } }.exceptionOrNull()
+        check(error === primary && primary.suppressed.single() === cleanup)
+    }
+    val idle = RustStream<Int>({ error("unexpected pull") }, { throw cleanup }, {})
+    check(runCatching { idle.use { it.close() } }.exceptionOrNull() === cleanup)
+    check(cleanup.suppressed.isEmpty())
+    println("PASS scoped first, pull/collector failures, host flow rejection and self-suppression")
+}
+
 fun main(args: Array<String>) = runBlocking {
     if (args.singleOrNull() == "init-failure") {
         var admitted = false
@@ -30,6 +58,7 @@ fun main(args: Array<String>) = runBlocking {
         println("receiver initialization failure precedes factory: passed")
         return@runBlocking
     }
+    streamScopeCases()
     var polls = 0
     var releases = 0
     val stream = RustStream<Int?>(

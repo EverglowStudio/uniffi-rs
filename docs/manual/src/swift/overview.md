@@ -44,6 +44,15 @@ including through `Result<T, E>`. For example, a Rust method returning
 Close a resource with its own report independently of its parent. It cannot be
 the result of an `owned_methods` entry.
 
+When a scope owns the resource, use `try await client.use { client in … }`.
+This returns the body's value after awaiting the configured close method.
+If both the body and close throw, the body error wins. Call `try await client.close()`
+again to read its report or error. If a view only borrows a shared client,
+scope its stream instead so that leaving the view closes just that subscription.
+
+The generated scopes use `#isolation` to keep the body on its caller's actor.
+Use a Swift 6 compiler in Swift 5 or Swift 6 language mode.
+
 Concurrent and repeated closes await the same task and observe its result,
 including failure. Cancelling a waiter does not cancel that shared task.
 The task releases the wrapper's Rust reference once, even on failure or if
@@ -61,10 +70,10 @@ release the receiver or register a shared close.
 
 Ordinary async call cancellation still cancels the Rust operation. Await the
 cancelled `Task.value` to confirm that Rust and callback cleanup has completed.
-For output streams, iterator destruction after a bare `break` requests cancellation;
-it cannot await cleanup. Call `try await stream.close()` after the loop, and on
-its error path, when the next operation depends on completed cleanup. A stream's
-close is also shared, repeatable and independent of other subscriptions.
+For output streams, iterator destruction after a bare `break` requests cancellation.
+Use [`try await stream.use { … }`](../futures.md#swift) to await cleanup on every
+exit, including cancellation. An explicit `try await stream.close()` shares the
+same result. Closing a subscription leaves other readers and the owner running.
 
 ## Generated files
 

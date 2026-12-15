@@ -111,19 +111,21 @@ handle through the Rust cancellation path. Ordinary generated async calls use
 the same task-cancellation integration and surface Rust cancellation as
 `CancellationError` only after cleanup acknowledgement. The generated stream is
 `Sendable` when its element is `Sendable`. A bare loop `break` releases its iterator
-and requests cancellation, but cannot await it. Await `stream.close()` to confirm
-cleanup before proceeding; repeated and concurrent closes join the same result,
-independently of the cancellation state of an individual waiter.
+and requests cancellation, but cannot await it. Use `try await stream.use { … }`
+or await `stream.close()` to confirm cleanup before proceeding. Repeated and
+concurrent closes join the same result, independently of the cancellation
+state of an individual waiter. A failing scope preserves its body error.
 
 ### Kotlin
 
-Output functions return `UniFfiStream<T> : Flow<T>`, not a bare `Flow<T>`.
-The first `collect` starts the native stream; an `AtomicBoolean` claim makes a
-sequential or concurrent second collection fail before another start. The
-collector's `finally` awaits the once-only native close in `NonCancellable` for
-completion, failure, early `take`, and coroutine cancellation. An explicit
-`stream.close()` also waits for cleanup. Closing one subscription does not affect
-another subscription or its owning client.
+JNA output functions return `UniFfiStream<T> : Flow<T>`. JNI declares `Flow<T>`
+and supplies `uniffi.use` and `uniffi.close` for the original Rust subscription.
+Both allow a single collection and await the once-only native close in
+`NonCancellable` on completion, failure, early `take` and coroutine cancellation.
+`stream.use { it.first() }` also checks the close result on early exit. When
+both the body and cleanup fail, the cleanup error is suppressed on the body
+exception. An explicit `stream.close()` waits for the same cleanup. Closing
+one subscription does not affect another subscription or its owning client.
 
 This does not change the foreign input-stream API: an input stream argument is
 still a producer `Flow<T>` lowered into Rust, not an output `UniFfiStream<T>`.

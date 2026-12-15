@@ -13,39 +13,68 @@ class RustStream<T> internal constructor(
     private val collected = java.util.concurrent.atomic.AtomicBoolean(false)
     private val pulling = java.util.concurrent.atomic.AtomicBoolean(false)
     private val closing = java.util.concurrent.atomic.AtomicBoolean(false)
-    private val closed = kotlinx.coroutines.CompletableDeferred<Unit>()
+    private val closed = kotlinx.coroutines.CompletableDeferred<Result<Unit>>()
 
     suspend fun next(): StreamStep<T> {
         check(pulling.compareAndSet(false, true)) { "concurrent stream next() is not supported" }
         try {
-            if (closing.get()) { closed.await(); return StreamStep.Done }
+            if (closing.get()) { closed.await().getOrThrow(); return StreamStep.Done }
             return pull()
         } catch (error: Throwable) {
-            close()
+            closeAfterFailure(error)
             throw error
         } finally { pulling.set(false) }
     }
 
     suspend fun close() = kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
         if (closing.compareAndSet(false, true)) {
-            try { release(); cleanable.clean(); closed.complete(Unit) }
-            catch (error: Throwable) { closed.completeExceptionally(error) }
+            closed.complete(runCatching { release() })
+            cleanable.clean()
         }
         closed.await()
-    }
+    }.getOrThrow()
 
     @OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
     override suspend fun collect(collector: kotlinx.coroutines.flow.FlowCollector<T>) {
         check(collected.compareAndSet(false, true)) { "Rust stream can only be collected once" }
-        try {
+        use {
             while (true) {
                 when (val step = next()) {
-                    is StreamStep.Item -> collector.emit(step.value)
-                    StreamStep.Done -> return
+                    is StreamStep.Item -> try {
+                        collector.emit(step.value)
+                    } catch (stop: kotlin.coroutines.cancellation.CancellationException) {
+                        // first/take swallow this signal, including any suppressed
+                        // error. Report failed cleanup unless the Job was cancelled.
+                        if (kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.isCancelled != true) close()
+                        throw stop
+                    }
+                    StreamStep.Done -> break
                 }
             }
-        } finally { close() }
+        }
     }
+}
+
+private suspend fun RustStream<*>.closeAfterFailure(error: Throwable) {
+    try {
+        close()
+    } catch (cleanup: Throwable) {
+        // next, collect and use can all observe the same failed cleanup.
+        if (error !== cleanup && error.suppressed.none { it === cleanup }) error.addSuppressed(cleanup)
+    }
+}
+
+/** Scope the original Rust subscription, before applying any Flow operators. */
+suspend fun <T, R> kotlinx.coroutines.flow.Flow<T>.use(block: suspend (kotlinx.coroutines.flow.Flow<T>) -> R): R {
+    require(this is RustStream<*>) { "use requires the original UniFFI output stream" }
+    val result = try {
+        block(this)
+    } catch (error: Throwable) {
+        closeAfterFailure(error)
+        throw error
+    }
+    close()
+    return result
 }
 
 suspend fun kotlinx.coroutines.flow.Flow<*>.close() {

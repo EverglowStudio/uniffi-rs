@@ -12,6 +12,7 @@ private class CloseOnly(private val finish: suspend () -> Unit): UniffiInputStre
 private class CloseGateFailure(val payload: Any = Any()): Exception("close failed")
 
 fun main() = runBlocking {
+    streamScopeCases()
     lazyInputFrameCases()
     terminalAcknowledgementCases()
     withTimeout(10_000) {
@@ -77,6 +78,42 @@ fun main() = runBlocking {
     println("3 input close protocol scenarios passed")
 }
 
+private suspend fun streamScopeCases() = withTimeout(10_000) {
+    val entered = CompletableDeferred<Unit>()
+    val release = CompletableDeferred<Unit>()
+    val failure = IllegalStateException("cleanup")
+    val values = UniFfiStream({ __UniffiStreamNext.Item(7) }) {
+        entered.complete(Unit)
+        release.await()
+        throw failure
+    }
+    val first = async { runCatching { values.use { it.first() } } }
+    entered.await()
+    val waiter = async(start = CoroutineStart.UNDISPATCHED) { runCatching { values.close() } }
+    assertFalse(first.isCompleted || waiter.isCompleted)
+    release.complete(Unit)
+    assertSame(failure, first.await().exceptionOrNull())
+    assertSame(failure, waiter.await().exceptionOrNull())
+
+    val pending = UniFfiStream({ __UniffiStreamNext.Item(7) }) { throw failure }
+    val page = launch(start = CoroutineStart.UNDISPATCHED) {
+        val stopped = assertFailsWith<CancellationException> {
+            pending.use { it.collect { awaitCancellation() } }
+        }
+        assertSame(failure, stopped.suppressed.single())
+    }
+    page.cancelAndJoin()
+    val primary = IllegalArgumentException("body")
+    val stream = UniFfiStream({ __UniffiStreamNext.Item(7) }) { throw failure }
+    val error = runCatching { stream.use { it.collect { throw primary } } }.exceptionOrNull()
+    assertSame(primary, error)
+    assertSame(failure, primary.suppressed.single())
+    val idle = UniFfiStream<Int>({ error("unexpected pull") }) { throw failure }
+    assertSame(failure, runCatching { idle.use { it.close() } }.exceptionOrNull())
+    assertTrue(failure.suppressed.isEmpty())
+    println("PASS scoped first, concurrent close, original error and self-suppression")
+}
+
 private suspend fun terminalAcknowledgementCases() = coroutineScope {
     for (business in listOf(false, true)) {
         val expected = IllegalArgumentException("typed error")
@@ -97,7 +134,7 @@ private suspend fun terminalAcknowledgementCases() = coroutineScope {
         val freed = AtomicInteger()
         val closed = AtomicInteger()
         val stream = UniFfiStream.rustSubscription<Int>({
-            uniffiRustCallAsync(
+            uniffiRustCallAsyncMock(
                 1L, { _, callback, data -> callback.callback(data, 0) }, {},
                 { _, status ->
                     if (failure == "complete") throw expected
@@ -160,7 +197,7 @@ private suspend fun terminalAcknowledgementCases() = coroutineScope {
         val frameReturned = AtomicBoolean(false); val calls = AtomicInteger()
         val stream = UniFfiStream.rustSubscription<Int>({
             try {
-                uniffiRustCallAsync(
+                uniffiRustCallAsyncMock(
                     1L, { _, callback, data -> callback.callback(data, 0) }, {},
                     { _, _ -> RustBuffer.ByValue(ByteBuffer.wrap(byteArrayOf(2))) },
                     { freeEntered.complete(Unit); check(freeRelease.await(5, java.util.concurrent.TimeUnit.SECONDS)) },

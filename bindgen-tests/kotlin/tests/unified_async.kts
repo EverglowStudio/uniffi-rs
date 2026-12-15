@@ -296,12 +296,14 @@ runBlocking {
         collector.join()
         assertEquals(1u, tracker.counts().cleaned)
     }
-    nativeCase("take finally and repeated close share real acknowledgement") {
+    nativeCase("scoped take, cancellation and repeated close share real acknowledgement") {
         val tracker = UnifiedTracker()
         val cleanup = UnifiedGate()
         val stream = unifiedValues(9u, false, tracker, cleanup)
         try {
-            val collector = launch { assertEquals(listOf<UInt?>(null), stream.take(1).toList()) }
+            val collector = launch {
+                assertEquals(listOf<UInt?>(null), stream.use { it.take(1).toList() })
+            }
             eventually { tracker.counts().dropped == 1u }
             val close = launch(start = CoroutineStart.UNDISPATCHED) { stream.close() }
             collector.cancel(); close.cancel()
@@ -312,6 +314,25 @@ runBlocking {
             joinAll(collector, close)
             assertEquals(1u, tracker.counts().cleaned)
         } finally { cleanup.open() }
+    }
+    nativeCase("scoped first, idle exit and native cleanup failure") {
+        val open = UnifiedGate().also { it.open() }
+        val early = UnifiedTracker()
+        assertNull(unifiedValues(3u, false, early, open).use { it.first() })
+        assertEquals(UnifiedCounts(1u, 1u, 1u, 1u), early.counts())
+        val idle = UnifiedTracker()
+        unifiedValues(3u, false, idle, open).use { }
+        assertEquals(UnifiedCounts(1u, 0u, 1u, 1u), idle.counts())
+
+        assertFailsWith<InternalException> { unifiedFailingCleanup().first() }
+        assertFailsWith<InternalException> { unifiedFailingCleanup().take(1).collect() }
+        val stream = unifiedFailingCleanup()
+        val failure = assertFailsWith<InternalException> { stream.use { it.first() } }
+        assertSame(failure, assertFailsWith<InternalException> { stream.close() })
+        val primary = IllegalArgumentException("collector")
+        val error = runCatching { unifiedFailingCleanup().use { it.collect { throw primary } } }.exceptionOrNull()
+        assertSame(primary, error)
+        assertIs<InternalException>(primary.suppressed.single())
     }
     nativeCase("close an uncollected subscription without a pull") {
         val tracker = UnifiedTracker()

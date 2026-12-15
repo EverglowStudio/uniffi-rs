@@ -133,8 +133,8 @@ and registered cleanup, use the operation for your binding.
 
 | Binding | Wait for stream cleanup | Early exit |
 | --- | --- | --- |
-| Swift | `try await values.close()` | `values.cancel()` and iterator destruction only request cancellation. |
-| Kotlin JNA and JNI | `values.close()` | Collection awaits cleanup in `finally`, including after `take(1)`. |
+| Swift | `try await values.close()` | Use `values.use { … }` to await cleanup on early exit. Iterator destruction only requests cancellation. |
+| Kotlin JNA and JNI | `values.close()` | Collection awaits cleanup. Use `values.use { it.first() }` to check the close result on early exit. |
 | JavaScript / TypeScript | `await values.cancel()` | Breaking out of `for await` awaits cleanup. |
 | ArkTS | `await values.cancel()` | Use `finally` around manual pulls. |
 
@@ -230,33 +230,42 @@ let call = Task { try await ready(value: 7) }
 call.cancel()
 do { print(try await call.value) } catch { print(error) }
 
-let values = canonicalInfallible() // UniFfiStream<UInt32>, an AsyncSequence.
-do {
-    for try await value in values { print(value); break }
-} catch {
-    try? await values.close()
-    throw error
+let first = try await canonicalInfallible().use { values in
+    try await values.first { @Sendable _ in true }
 }
-try await values.close()
+if let first { print(first) }
+
+// Each call creates a new subscription.
+try await canonicalInfallible().use { values in
+    for try await value in values {
+        print(value)
+        break
+    }
+}
 ```
 
-Task cancellation reaches Rust. After a `break`, or before an early `return`,
-await `values.close()` to join the pending pull and producer cleanup. Even a
-cancelled task can await this shared close. Repeated calls observe the same
-outcome, including cleanup failure. The `catch` above uses `try?` to preserve
-the original error. A second iterator is rejected on its first `next()`.
-Iterator copies share one subscription and cannot overlap pulls.
+`UniFfiStream` is a single-use `AsyncSequence`. The `use` body inherits the
+caller's actor isolation. It can return early, skip iteration or throw. Before
+leaving the scope, `use` awaits producer cleanup even if the task was cancelled.
+It returns the body's value on success and throws a cleanup error if close
+fails. If both fail, the body error wins. Keep the stream and call
+`try await values.close()` again to inspect the shared cleanup result.
+
+Outside `use`, a bare `break` only requests cancellation. Await `values.close()`
+to join the pending pull and cleanup. A second iterator is rejected on its
+first `next()`. Iterator copies share one subscription and cannot overlap pulls.
 
 ### Kotlin JNA and JNI
 
 ```kotlin
 // Import the generated functions and kotlinx.coroutines / flow helpers.
+// For JNI also import uniffi.use.
 coroutineScope {
     val call = launch { println(ready(7u)) }
     call.cancelAndJoin()
 }
-val values = canonicalInfallible()
-values.take(1).collect { println(it) }
+val first = canonicalInfallible().use { it.first() }
+println(first)
 ```
 
 Both backends expose suspend calls and Flow consumption. JNA returns
@@ -266,12 +275,21 @@ awaits cleanup on completion, failure or interruption, including `take(1)`.
 Cancelling the calling Job requests Rust cancellation, and its join waits for
 registered cleanup.
 
-If you skip collection, call `values.close()`. For JNI, import `uniffi.close`.
-This extension only supports the original generated flow. Operators such as
-`map` or `take` return a different flow. Both backends run close in
-`NonCancellable` internally, so a
-cancelled coroutine can still wait for cleanup. Repeated calls share the
-outcome, including cleanup failure.
+Call `use` on the original subscription, before applying any operators. It
+checks the close result after an early `first()` or `take(1)`, and closes even
+if the body skips collection. If the body and cleanup both fail, the body
+exception carries the cleanup error in `suppressed`. Outside a scope, close
+uncollected streams explicitly with `values.close()`.
+
+Flow operators such as `first()` and `take(1)` stop emission by throwing a
+`CancellationException` while the collecting Job is still active. If cleanup
+fails at this point, it is the error reported to the caller. When the Job itself
+is cancelled, cancellation stays primary and cleanup failure is suppressed.
+
+For JNI, import `uniffi.use` and `uniffi.close` as needed. These extensions
+require the original generated flow. Apply `map` and other operators inside
+`use`. Both backends close in `NonCancellable`, so a cancelled coroutine can
+still wait for cleanup. Repeated calls share the outcome, including failure.
 
 For JNA, ordinary Rust object public interfaces also retain `UniFfiStream` for
 both synchronous and suspend stream-returning methods. For example, the
@@ -281,7 +299,7 @@ both synchronous and suspend stream-returning methods. For example, the
 val owner = StreamOwner("example")
 try {
     val api: StreamOwnerInterface = owner
-    api.values(3u).take(1).collect { println(it) }
+    println(api.values(3u).use { it.first() })
 } finally {
     owner.destroy()
 }

@@ -50,9 +50,11 @@ member `use` performs its business close as well.
 Ordinary suspending calls retain their existing cancellation behavior. Use
 `cancelAndJoin()` (or cancel then join) to confirm Rust and callback cleanup.
 Output streams implement `Flow`. Collector completion, failure, `take`, and
-coroutine cancellation execute an awaited, noncancellable close in `finally`.
-An explicit stream `close()` also waits for cleanup. Each subscription and resource
-has independent close state; ending one does not close another client or stream.
+coroutine cancellation all await a noncancellable close. Scope the original
+subscription with `client.values().use { it.first() }` to cover early returns
+even before collection starts. JNI callers import `uniffi.use` for this flow
+extension. An explicit stream `close()` waits for the same cleanup. Each
+subscription closes independently of its client and other streams.
 
 Lists and maps do not acquire ownership of resource cleanup. Close resources at
 their application scope; ordinary contained wrappers continue to use the Cleaner.

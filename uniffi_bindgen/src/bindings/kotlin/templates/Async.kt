@@ -52,28 +52,23 @@ private fun <T> __uniffiLiftStreamNext(
 
 private class UniffiStreamLifetime(private val closeSubscription: suspend () -> Unit): Runnable {
     val closing = AtomicBoolean(false)
-    private val closed = CompletableDeferred<Unit>()
+    private val closed = CompletableDeferred<Result<Unit>>()
 
     fun acknowledgeRustTerminal() {
         // Only a fully returned native Done/Error may supply this acknowledgement.
         // A close that already owns completion must keep its own result, even failure.
-        if (closing.compareAndSet(false, true)) closed.complete(Unit)
+        if (closing.compareAndSet(false, true)) closed.complete(Result.success(Unit))
     }
 
     private suspend fun finishClose() {
-        try {
-            closeSubscription()
-            closed.complete(Unit)
-        } catch (error: Throwable) {
-            closed.completeExceptionally(error)
-        }
+        closed.complete(runCatching { closeSubscription() })
     }
 
     suspend fun close() {
         withContext(NonCancellable) {
             if (closing.compareAndSet(false, true)) finishClose()
             closed.await()
-        }
+        }.getOrThrow()
     }
 
     override fun run() {
@@ -115,19 +110,43 @@ public class UniFfiStream<T> private constructor(
         }
     }
 
+    /** Await the close result even when collection never starts or first() returns early. */
+    public suspend fun <R> use(block: suspend (UniFfiStream<T>) -> R): R {
+        val result = try {
+            block(this)
+        } catch (error: Throwable) {
+            try {
+                close()
+            } catch (cleanup: Throwable) {
+                // collect and its enclosing scope share the same close result.
+                if (error !== cleanup && error.suppressed.none { it === cleanup }) error.addSuppressed(cleanup)
+            }
+            throw error
+        }
+        close()
+        return result
+    }
+
     @OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
     override suspend fun collect(collector: FlowCollector<T>) {
         if (!consumed.compareAndSet(false, true)) {
             throw InternalException("UniFFI output streams may only be consumed once")
         }
         if (lifetime.closing.get()) throw InternalException("UniFFI output stream is closed")
-        var failure: Throwable? = null
-        try {
+        use {
             while (true) {
                 currentCoroutineContext().ensureActive()
                 if (lifetime.closing.get()) throw CancellationException("UniFFI output stream is closed")
                 when (val step = next()) {
-                    is __UniffiStreamNext.Item -> collector.emit(step.value)
+                    is __UniffiStreamNext.Item -> try {
+                        collector.emit(step.value)
+                    } catch (stop: CancellationException) {
+                        // first/take stop emission with a cancellation signal
+                        // while the collecting Job is still active. They swallow
+                        // that signal, including any suppressed close error.
+                        if (currentCoroutineContext()[Job]?.isCancelled != true) close()
+                        throw stop
+                    }
                     __UniffiStreamNext.Done -> {
                         if (rustTerminalAcknowledgesClose) lifetime.acknowledgeRustTerminal()
                         break
@@ -137,17 +156,6 @@ public class UniFfiStream<T> private constructor(
                         throw step.error
                     }
                 }
-            }
-        } catch (error: Throwable) {
-            failure = error
-            throw error
-        } finally {
-            try {
-                close()
-            } catch (cleanupError: Throwable) {
-                val originalError = failure
-                if (originalError == null) throw cleanupError
-                originalError.addSuppressed(cleanupError)
             }
         }
     }

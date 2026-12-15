@@ -125,6 +125,7 @@
             print("PASS generic optional item, no prefetch and EOF")
         }
         precondition(uniffiContinuationHandleMap.count == 0)
+        try await streamScopeCases()
         try await mergedRustFrameCases()
         try await terminalAcknowledgementCases()
         try await mergedItemCases()
@@ -294,6 +295,83 @@ fileprivate func mergedItemCases() async throws {
 }
 
 fileprivate enum TerminalGateError: Error { case business, close, lift }
+
+@MainActor
+fileprivate func streamScopeCases() async throws {
+    let entered = Signal(), release = Signal(), closed = Signal()
+    let stream = UniFfiStream<Int>(rustSubscriptionHandle: 60, next: { _ in .item(7) },
+        cancel: { _ in preconditionFailure("idle cancel could consume cleanup failure") },
+        close: { _ in
+            entered.fire()
+            await release.wait()
+            closed.fire()
+            throw TerminalGateError.close
+        })
+    var rendered: Int?
+    let worker = Task {
+        try await stream.use { values in
+            rendered = try await values.first { @Sendable _ in true }
+            return rendered
+        }
+    }
+    await entered.wait()
+    precondition(!closed.isSet)
+    release.fire()
+    do { _ = try await worker.value; preconditionFailure("first hid close failure") }
+    catch TerminalGateError.close {}
+    precondition(rendered == 7 && closed.isSet)
+    do { try await stream.close(); preconditionFailure("lost close failure") }
+    catch TerminalGateError.close {}
+
+    let pulling = Signal(), cancelled = Signal(), drained = Signal()
+    let pending = UniFfiStream<Int>(rustSubscriptionHandle: 63, next: { _ in
+        pulling.fire()
+        await cancelled.wait()
+        throw CancellationError()
+    }, cancel: { _ in cancelled.fire() }, close: { _ in
+        drained.fire()
+        throw TerminalGateError.close
+    })
+    let page = Task { try await pending.use { try await $0.first { @Sendable _ in true } } }
+    await pulling.wait()
+    page.cancel()
+    do { _ = try await page.value; preconditionFailure("cancelled pull returned a value") }
+    catch is CancellationError {}
+    precondition(drained.isSet)
+    do { try await pending.close(); preconditionFailure("lost secondary failure") }
+    catch TerminalGateError.close {}
+
+    for source in ["body", "host", "typed", "native"] {
+        let closed = Signal()
+        let close: @Sendable (UInt64) async throws -> Void = { _ in
+            closed.fire()
+            throw TerminalGateError.close
+        }
+        let values: UniFfiStream<Int>
+        if source == "native" {
+            values = UniFfiStream(rustSubscriptionHandle: 62,
+                next: { _ in throw TerminalGateError.business }, cancel: { _ in }, close: close)
+        } else {
+            values = UniFfiStream(handle: 61, next: { _ in
+                if source == "typed" { return .error(TerminalGateError.business) }
+                precondition(source == "host")
+                throw TerminalGateError.business
+            }, cancel: { _ in }, close: close)
+        }
+        do {
+            try await values.use { values in
+                if source == "body" { throw TerminalGateError.business }
+                var iterator = values.makeAsyncIterator()
+                _ = try await iterator.next()
+            }
+            preconditionFailure("expected primary failure")
+        } catch TerminalGateError.business {}
+        precondition(closed.isSet)
+        do { try await values.close(); preconditionFailure("lost secondary failure") }
+        catch TerminalGateError.close {}
+    }
+    print("PASS MainActor stream scope awaits cleanup and preserves primary errors")
+}
 
 fileprivate func terminalAcknowledgementCases() async throws {
     do {

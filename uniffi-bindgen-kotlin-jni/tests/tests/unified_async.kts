@@ -6,6 +6,7 @@ import kotlin.test.*
 import uniffi.RustStream
 import uniffi.StreamStep
 import uniffi.close
+import uniffi.use
 import uniffi.uniffi_bindgen_tests.*
 
 suspend fun eventually(condition: () -> Boolean) = withTimeout(10_000) {
@@ -119,8 +120,39 @@ suspend fun lifecycleContract() = withTimeout(15_000) {
     println("PASS native resource close: release, concurrent/cancelled waiters, isolation, in-flight calls, failure, use")
 }
 
+suspend fun streamScopeContract() = withTimeout(15_000) {
+    val open = UnifiedGate().also { it.open() }
+    val scoped = UnifiedTracker()
+    assertNull(unifiedValues(3u, false, scoped, open).use { it.first() })
+    assertEquals(UnifiedCounts(1u, 1u, 1u, 1u), scoped.counts())
+    val idle = UnifiedTracker()
+    unifiedValues(3u, false, idle, open).use { }
+    assertEquals(UnifiedCounts(1u, 0u, 1u, 1u), idle.counts())
+    assertFailsWith<uniffi.InternalException> { unifiedFailingCleanup().first() }
+    assertFailsWith<uniffi.InternalException> { unifiedFailingCleanup().take(1).collect() }
+    val failingScope = unifiedFailingCleanup()
+    val failure = assertFailsWith<uniffi.InternalException> { failingScope.use { it.first() } }
+    assertSame(failure, assertFailsWith<uniffi.InternalException> { failingScope.close() })
+    val primary = IllegalArgumentException("collector")
+    val error = runCatching { unifiedFailingCleanup().use { it.collect { throw primary } } }.exceptionOrNull()
+    assertSame(primary, error)
+    assertIs<uniffi.InternalException>(primary.suppressed.single())
+
+    val entered = CompletableDeferred<Unit>()
+    val page = launch {
+        val cancelled = assertFailsWith<CancellationException> {
+            unifiedFailingCleanup().use { it.collect { entered.complete(Unit); awaitCancellation() } }
+        }
+        assertIs<uniffi.InternalException>(cancelled.suppressed.single())
+    }
+    entered.await()
+    page.cancelAndJoin()
+    println("PASS JNI first, idle exit, cancellation, native cleanup failure and dual failures")
+}
+
 runBlocking {
     lifecycleContract()
+    streamScopeContract()
     assertEquals(3u, unifiedReady(3u))
     assertEquals(4u, unifiedFuture(4u))
     assertEquals(5u, unifiedBoxed(5u))

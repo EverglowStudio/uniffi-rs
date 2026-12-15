@@ -357,6 +357,57 @@ func testOutputClose() async throws {
     print("PASS dropped close waiter, shared ack and early-loop cleanup")
 }
 
+func testStreamScopes() async throws {
+    let open = UnifiedGate()
+    open.open()
+    let early = UnifiedTracker(), idle = UnifiedTracker()
+    let first = try await unifiedValues(count: 3, fail: false, tracker: early, cleanup: open).use {
+        try await $0.first { @Sendable _ in true }
+    }
+    guard case .some(.none) = first else { preconditionFailure("lost optional first item") }
+    counts(early, 1, 1, 1, 1)
+    try await unifiedValues(count: 3, fail: false, tracker: idle, cleanup: open).use { _ in }
+    counts(idle, 1, 0, 1, 1)
+
+    let tracker = UnifiedTracker(), cleanup = UnifiedGate()
+    let entered = SwiftGate(), resume = SwiftGate()
+    let finished = TestLocked(false)
+    let page = Task {
+        defer { finished.update { $0 = true } }
+        try await unifiedValues(count: 3, fail: false, tracker: tracker, cleanup: cleanup).use { stream in
+            for try await _ in stream {
+                entered.open()
+                await resume.wait()
+                try Task.checkCancellation()
+            }
+        }
+    }
+    await entered.wait()
+    page.cancel()
+    resume.open()
+    try await eventually("cancelled scope did not release its producer") { tracker.counts().dropped == 1 }
+    counts(tracker, 1, 1, 1, 0)
+    precondition(!finished.read())
+    cleanup.open()
+    await cancelled(page)
+    counts(tracker, 1, 1, 1, 1)
+
+    for failBody in [false, true] {
+        let stream = unifiedFailingCleanup()
+        do {
+            try await stream.use { values in
+                equal(try await values.first { @Sendable _ in true }, 7)
+                if failBody { throw UnifiedError.Item }
+            }
+            preconditionFailure("early exit swallowed cleanup failure")
+        } catch UnifiedError.Item { precondition(failBody) }
+        catch { precondition(!failBody && error.localizedDescription.contains("stream cleanup failed")) }
+        do { try await stream.close(); preconditionFailure("lost shared cleanup failure") }
+        catch { precondition(error.localizedDescription.contains("stream cleanup failed")) }
+    }
+    print("PASS scoped first, idle exit, cancellation and native cleanup failure")
+}
+
 func testFactoriesAndMethods() async throws {
     let service = UnifiedService()
     equal(try await service.future(value: 17), 17)
@@ -1002,6 +1053,47 @@ func testObservationNextBeforeClose() async throws {
     print("PASS terminal next shares cleanup failure with stream and owner close, but keeps item errors separate")
 }
 
+@MainActor
+func testResourceScopes() async throws {
+    let open = UnifiedGate()
+    open.open()
+    let tracker = UnifiedTracker()
+    let client = UnifiedLifecycle(tracker: tracker, cleanup: open, fail: false)
+    let view = UnifiedTracker()
+    var rendered: UInt32?
+    let value = try await client.use { client in
+        try await client.observeAfter(ready: open, handoff: open, tracker: view, cleanup: open, fail: false).use { frames in
+            for try await frame in frames {
+                MainActor.preconditionIsolated()
+                rendered = frame
+                if frame != nil { break }
+            }
+        }
+        counts(view, 1, 2, 1, 1)
+        return try await client.ping()
+    }
+    equal(value, 7)
+    equal(rendered, 1)
+    counts(tracker, 1, 0, 1, 1)
+    equal(try await client.close(), UnifiedCloseReport(acknowledged: true, sequence: 1))
+
+    for failBody in [false, true] {
+        let tracker = UnifiedTracker()
+        let client = UnifiedLifecycle(tracker: tracker, cleanup: open, fail: true)
+        do {
+            try await client.use { _ in
+                if failBody { throw UnifiedError.Item }
+            }
+            preconditionFailure("missed close failure")
+        } catch UnifiedError.Item { precondition(failBody) }
+        catch UnifiedError.Closed { precondition(!failBody) }
+        do { _ = try await client.close(); preconditionFailure("lost shared close failure") }
+        catch UnifiedError.Closed {}
+        counts(tracker, 1, 0, 1, 1)
+    }
+    print("PASS MainActor resource scope returns body value and preserves both failures")
+}
+
 func testResourceLifecycle() async throws {
     let tracker = UnifiedTracker()
     let cleanup = UnifiedGate()
@@ -1101,6 +1193,8 @@ func testResourceLifecycle() async throws {
     print("PASS resource close releases retained wrapper; concurrent/cancelled waiters, failure and client isolation")
 }
 
+try await testResourceScopes()
+
 let completion = DispatchGroup()
 completion.enter()
 Task.detached {
@@ -1118,6 +1212,7 @@ Task.detached {
         try await testOutputValues()
         try await testOutputError()
         try await testOutputClose()
+        try await testStreamScopes()
         try await testFactoriesAndMethods()
         try await testInputs()
         try await testInputCancellation()
@@ -1128,7 +1223,7 @@ Task.detached {
         try await testLocalCancellation()
         equal(uniffiInputStreamHandleCountUniffiBindgenTests(), 0)
         equal(uniffiForeignFutureHandleCountUniffiBindgenTests(), 0)
-        print("S04 Swift shared fixture: 20 groups passed")
+        print("S04 Swift shared fixture: 22 groups passed")
     } catch {
         preconditionFailure("S04 Swift shared fixture failed: \(error)")
     }

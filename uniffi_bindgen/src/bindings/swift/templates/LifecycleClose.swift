@@ -22,3 +22,12 @@
         }
         return try await task.value
     }
+
+    /// Await resource cleanup on every exit. Call the close method again to
+    /// inspect its report, including when the body threw an error.
+    public func use<R: Sendable>(
+        isolation: isolated (any Actor)? = #isolation,
+        _ body: ({{ impl_class_name }}) async throws -> R
+    ) async throws -> R {
+        try await uniffiUse(self, isolation: isolation, body, close: {{ meth.name()|fn_name }})
+    }
