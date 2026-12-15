@@ -47,8 +47,7 @@ try {
   const windowResult = await deadline(page.evaluate(async () => {
     if (!(globalThis instanceof Window) || location.protocol !== 'http:') throw new Error('expected real HTTP Window');
     const { deadline, runContract } = await import('/contract.mjs');
-    const root = await import('/generated/browser/index.js');
-    return deadline(runContract(root, 'chrome-window'), 'Window suite', 55000);
+    return deadline(runContract('browser', 'chrome-window'), 'Window suite', 55000);
   }), 'Chrome Window evaluation', 60000);
   console.log(JSON.stringify(windowResult));
   const workerResult = await deadline(page.evaluate(async () => {

@@ -25,6 +25,8 @@ use crate::{
     AstVariant, FacadeError, PublicAst, PublicFile, PublicFileRole,
 };
 
+const THROWN_ERROR_PATH: &str = "error";
+
 #[derive(Clone, Debug)]
 struct Model<'a> {
     ast: &'a PublicAst,
@@ -221,7 +223,7 @@ impl<'a> Model<'a> {
         let ValueType::Named(type_key) = ty else {
             return None;
         };
-        // Only the remaining resource paths affect conversion at this point.
+        // Distinguish an exception from a return value of the same error type.
         // Keeping the full value path would create a new key on every recursive
         // edge; keeping only the type would mix distinct callback contracts.
         let relative_path = |resource_path: &str| {
@@ -248,6 +250,7 @@ impl<'a> Model<'a> {
         Some(NamedHelperKey {
             type_key: type_key.clone(),
             operation_id,
+            thrown_error: path == THROWN_ERROR_PATH,
             callbacks,
             streams,
         })
@@ -280,6 +283,7 @@ impl<'a> Model<'a> {
 struct NamedHelperKey {
     type_key: TypeSourceKey,
     operation_id: Option<uniffi_js_abi::OperationId>,
+    thrown_error: bool,
     callbacks: Vec<(usize, String)>,
     streams: Vec<(uniffi_js_abi::StreamUseSiteId, String)>,
 }
@@ -2596,7 +2600,7 @@ fn render_operation_helpers(
                 helpers,
                 &format!("operation_{}_error", operation.id.index()),
                 &ValueType::Named(ty.source_key.clone()),
-                "error",
+                THROWN_ERROR_PATH,
                 Some(operation.id),
             );
             format!(
@@ -3411,8 +3415,11 @@ fn lift_body(
                 }
                 AstTypeKind::Error { variants } => {
                     let error_name = model.type_name(key);
-                    let unit_only = variants.iter().all(|variant| variant.fields.is_empty());
-                    let mut body = if unit_only {
+                    // Native ErrorData uses a string for every fieldless exception.
+                    // Ordinary values of a mixed error type always carry a tag.
+                    let allow_string_tag = path == THROWN_ERROR_PATH
+                        || variants.iter().all(|variant| variant.fields.is_empty());
+                    let mut body = if allow_string_tag {
                         format!(
                             "const rawValue: ArkValue = {expression}; const rawCarrier: __ArkRecordCarrier{} = rawValue as __ArkRecordCarrier{}; const rawTag: ArkValue | undefined = rawValue instanceof ArkRecord ? {}(rawValue, \"tag\") : rawCarrier.tag; const tag: string = (rawTag === undefined ? rawValue : rawTag) as string;\n",
                             named.id.index(),

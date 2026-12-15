@@ -1,5 +1,6 @@
 import { unified_async_fixture as api } from './node/index.js';
-import { ready } from './browser/index.js';
+import { unified_async_fixture as browser } from './browser/index.js';
+import { initialize } from './browser/platform.js';
 
 export async function declarations() {
   const value: Promise<number> = api.directFuture(1);
@@ -23,7 +24,7 @@ export async function declarations() {
   const input: AsyncIterableIterator<number> = (async function* () { yield 1; })();
   const echo: AsyncIterable<number> = service.echo(input);
   const echoAsync: Promise<AsyncIterable<number>> = service.echoAsync(input);
-  const browser = await ready;
-  const browserFuture: Promise<number> = browser.unified_async_fixture.directBoxFuture(3);
+  await initialize();
+  const browserFuture: Promise<number> = browser.directBoxFuture(3);
   return { value, boxed, defaulted, plain, syncFactory, asyncFactory, futureFactory, method, methodFactory, browserFuture, resultValue, resultFuture, canonical, resultItems, resultFactory, futureResultFactory, echo, echoAsync, resultUnit, resultUnitFuture };
 }

@@ -331,7 +331,8 @@ streams with `done: true` after cleanup.
 ### ArkTS / Harmony
 
 ```typescript
-import { ArkItemStep, ArkErrorStep, CallController, unified_async_fixture as api } from "./generated/Index";
+import { unified_async_fixture as api } from "./generated/Index";
+import { ArkItemStep, ArkErrorStep, CallController } from "./generated/platform";
 
 const controller = new CallController();
 const call = api.ready(7, { signal: controller.signal });

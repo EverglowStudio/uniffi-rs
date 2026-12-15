@@ -8,6 +8,6 @@ const watchdog = setTimeout(() => {
   process.exit(1);
 }, 60000);
 try {
-  const root = await import(backend === 'napi' ? './generated/node/index.js' : './generated/browser/index.js');
-  console.log(JSON.stringify(await deadline(runContract(root, `node-${backend}`), backend, 55000)));
+  const target = backend === 'napi' ? 'node' : 'browser';
+  console.log(JSON.stringify(await deadline(runContract(target, `node-${backend}`), backend, 55000)));
 } finally { clearTimeout(watchdog); }

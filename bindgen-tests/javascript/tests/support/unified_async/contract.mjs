@@ -42,9 +42,11 @@ function cancelled(result, label) {
     `${label}: expected UniffiCancelled, got ${result.ok ? result.value : result.error?.stack ?? result.error}`);
 }
 
-export async function runContract(root, realm) {
-  await deadline(root.ready, `${realm} facade ready`);
-  const api = root.unified_async_fixture;
+export async function runContract(target, realm) {
+  const { unified_async_fixture: api } = await import(`./generated/${target}/index.js`);
+  const platform = await import(`./generated/${target}/platform.js`);
+  if (target === 'browser') await deadline(platform.initialize(), `${realm} Wasm initialization`);
+  const { releaseReference, session } = platform;
   assert(api, `${realm} generated namespace`);
   const cases = [];
   let sequence = 0;
@@ -182,8 +184,8 @@ export async function runContract(root, realm) {
     assert(counts(id).dropped === 1 && counts(id).cleaned === 1, 'close waits for object destruction and cleanup');
     const closed = await observe(counter.value()).result;
     assert(!closed.ok && !(closed.error instanceof api.FixtureError), 'closed is a framework error');
-    counter.dispose(); counter.dispose();
-    await component.close(); component.dispose();
+    releaseReference(counter); releaseReference(counter);
+    await component.close(); releaseReference(component);
   });
   await test('local-methods-interleave-and-host-callback-reenters', async () => {
     const component = api.LocalComponent.new(1), id = nextId(), blocked = nextId();
@@ -196,8 +198,8 @@ export async function runContract(root, realm) {
     open(blocked, 1);
     const result = await waiting.result;
     assert(result.ok && result.value === 12, 'suspended method resumes with current state');
-    open(id, 8); await counter.close(); counter.dispose();
-    await component.close(); component.dispose();
+    open(id, 8); await counter.close(); releaseReference(counter);
+    await component.close(); releaseReference(component);
   });
   await test('local-call-cancellation-awaits-owner-nested-cleanup', async () => {
     const component = api.LocalComponent.new(1), id = nextId(), call = nextId(), pre = nextId();
@@ -211,8 +213,8 @@ export async function runContract(root, realm) {
     controller.abort(); controller.abort();
     cancelled(await finishCleanup(call, operation), 'local nested cleanup');
     assert(await counter.value() === 6 && counts(id).dropped === 0, 'cancel releases request and retains object');
-    open(id, 8); await counter.close(); counter.dispose();
-    await component.close(); component.dispose();
+    open(id, 8); await counter.close(); releaseReference(counter);
+    await component.close(); releaseReference(component);
   });
   await test('local-close-cancels-calls-and-waits-for-body-drop', async () => {
     const component = api.LocalComponent.new(1), id = nextId(), call = nextId();
@@ -228,18 +230,18 @@ export async function runContract(root, realm) {
     open(id, 8);
     assert((await a.result).ok && (await b.result).ok, 'close succeeds after cleanup');
     assert(a.atSettlement.cleaned === 1 && b.atSettlement.cleaned === 1, 'object cleanup precedes close resolution');
-    counter.dispose(); await component.close(); component.dispose();
+    releaseReference(counter); await component.close(); releaseReference(component);
   });
   await test('local-last-proxy-dispose-requests-owner-release', async () => {
     const component = api.LocalComponent.new(1), id = nextId();
     const counter = await api.OwnerCounter.new(component, id, 0);
-    counter.dispose(); counter.dispose();
+    releaseReference(counter); releaseReference(counter);
     await until(() => counts(id).cleaning === 1, 'last proxy triggers owner destruction');
     const closing = observe(component.close());
     await delay(20);
     assert(!closing.settled && counts(id).dropped === 1, 'owner close waits for detached proxy cleanup');
     open(id, 8); assert((await closing.result).ok, 'owner release completes');
-    assert(counts(id).cleaned === 1, 'last proxy cleanup once'); component.dispose();
+    assert(counts(id).cleaned === 1, 'last proxy cleanup once'); releaseReference(component);
   });
   await test('local-owner-close-reclaims-all-objects', async () => {
     const component = api.LocalComponent.new(1), a = nextId(), b = nextId();
@@ -253,7 +255,7 @@ export async function runContract(root, realm) {
     assert(counts(a).dropped === 1 && counts(b).dropped === 1 && counts(a).cleaned === 1 && counts(b).cleaned === 1,
       'all owned resources cleaned once');
     await Promise.all([first.close(), second.close(), component.close()]);
-    first.dispose(); second.dispose(); component.dispose();
+    releaseReference(first); releaseReference(second); releaseReference(component);
   });
   await test('local-cancelled-return-proxy-releases-body-before-settlement', async () => {
     const component = api.LocalComponent.new(1), id = nextId();
@@ -264,7 +266,7 @@ export async function runContract(root, realm) {
     open(id, 8);
     cancelled(await operation.result, 'local returned proxy');
     assert(operation.atSettlement.cleaned === 1, 'no unpublished handle and cleanup before settlement');
-    await component.close(); component.dispose();
+    await component.close(); releaseReference(component);
   });
   for (const kind of ['object', 'owner']) {
     await test(`local-cancel-${kind}-close-awaits-original-cleanup`, async () => {
@@ -284,7 +286,7 @@ export async function runContract(root, realm) {
       assert((await other.result).ok, `second ${kind} close succeeds`);
       assert(operation.atSettlement.cleaned === 1 && other.atSettlement.cleaned === 1,
         `both ${kind} close waiters settle after destruction cleanup`);
-      await component.close(); counter.dispose(); component.dispose();
+      await component.close(); releaseReference(counter); releaseReference(component);
     });
   }
   // S05: ordinary business methods backed by public Rust actor APIs. Each case
@@ -298,7 +300,7 @@ export async function runContract(root, realm) {
     open(id, 8);
     await account.close();
     assert(counts(id).dropped === 1 && counts(id).cleaned === 1, 'actor body released before close');
-    account.dispose();
+    releaseReference(account);
   }
   function actorError(result, label, variant = null, kind = null) {
     assert(!result.ok && result.error instanceof api.ActorFixtureError, `${label}: typed business/lifecycle failure`);
@@ -374,7 +376,7 @@ export async function runContract(root, realm) {
       await until(() => counts(id).cleaning === 1, 'necessary result applied and body release begins');
       assert(counts(work).nested === 1 && counts(id).produced === 17 && !drain.settled, 'drain includes necessary completion message');
       open(id, 8); assert((await drain.result).ok && drain.atSettlement.cleaned === 1, 'drain awaits body cleanup');
-      await account.close(); account.dispose();
+      await account.close(); releaseReference(account);
     }
   });
   await test('actor-close-cancelled-waiter-keeps-shared-confirmation', async () => {
@@ -398,7 +400,7 @@ export async function runContract(root, realm) {
       await delay(20); assert(!first.settled && !second.settled, 'body cleanup gate holds both waiters');
       open(id, 8); cancelled(await first.result, 'cancelled close waiter');
       assert((await second.result).ok && first.atSettlement.cleaned === 1 && second.atSettlement.cleaned === 1, 'shared close is confirmed before either settlement');
-      await account.close(); account.dispose();
+      await account.close(); releaseReference(account);
     }
   });
   await test('actor-lifecycle-failure-is-not-masked-by-close', async () => {
@@ -410,7 +412,7 @@ export async function runContract(root, realm) {
       actorError(first, 'failed owner close', 'Runtime', 'StartFailed'); actorError(second, 'repeated failed owner close', 'Runtime', 'StartFailed');
       assert(counts(id).dropped === 1 && counts(id).cleaned === 1, 'failed lifecycle still cleans once');
       actorError(await observe(account.value()).result, 'failed actor stays closed', 'Runtime', 'Closed');
-      account.dispose();
+      releaseReference(account);
     }
   });
   await test('stream-none-eof-and-factory-adapter', async () => {
@@ -506,7 +508,7 @@ export async function runContract(root, realm) {
     for (const [method, expected] of [['syncValues', [11,12]], ['asyncValues', [13,14]], ['boxedValues', [15,16]], ['staticValues', [17]]]) {
       assert(JSON.stringify(await collect(provider[method]())) === JSON.stringify(expected), `Rust trait ${method}`);
     }
-    provider.dispose(); service.dispose();
+    releaseReference(provider); releaseReference(service);
   });
   await test('s03-host-trait-sync-async-boxed-stream', async () => {
     const provider = {
@@ -524,7 +526,7 @@ export async function runContract(root, realm) {
   await test('s03-object-input-demand-drop-await-return-onclose', async () => {
     const service = api.StreamService.new(), id = nextId(), returned = deferred(), closed = deferred();
     let pulls = 0, returning = 0, closing = 0, cleaned = 0;
-    const input = root.session.createInputStream({
+    const input = session.createInputStream({
       async next() { pulls++; return { done: false, value: 31 }; },
       async cancel() { returning++; await returned.promise; },
     }, { async onClose() { closing++; await closed.promise; cleaned++; } });
@@ -539,18 +541,18 @@ export async function runContract(root, realm) {
     assert(!operation.settled, 'Rust completion waits onClose');
     closed.resolve(); const result = await operation.result;
     assert(result.ok && result.value === 31 && operation.atSettlement.cleaned === 1, 'real producer cleanup precedes result');
-    assert(returning === 1 && closing === 1, 'producer closed once'); service.dispose();
+    assert(returning === 1 && closing === 1, 'producer closed once'); releaseReference(service);
   });
   await test('s03-host-input-error-cleans-producer', async () => {
     const service = api.StreamService.new(), id = nextId(); let drops = 0;
     const input = { async *[Symbol.asyncIterator]() { try { yield 1; throw new api.FixtureError('producer boom', 'Boom'); } finally { drops++; } } };
     const result = await observe(service.consume(input, id, 3)).result;
     assert(!result.ok && result.error instanceof api.FixtureError && drops === 1, 'host producer error propagates after generator finally');
-    service.dispose();
+    releaseReference(service);
   });
   await test('s03-host-trait-input-proxy-lives-through-await', async () => {
     const wait = deferred(), returned = deferred(); let pulled = 0, returning = 0, callbackDone = false;
-    const input = root.session.createInputStream({
+    const input = session.createInputStream({
       async next() { pulled++; return { value: 41, done: false }; },
       async cancel() { returning++; await returned.promise; },
     });
@@ -579,7 +581,7 @@ export async function runContract(root, realm) {
     returned.resolve(); assert((await operation.result).value === 41 && callbackDone, 'host input callback returns after cleanup');
     for (const unpolled of [false, true]) {
       const ack = deferred(); let returning = 0, calls = 0;
-      const input = root.session.createInputStream({
+      const input = session.createInputStream({
         async next() { return { done: false, value: 42 }; },
         async cancel() { returning++; await ack.promise; },
       });
@@ -607,7 +609,7 @@ export async function runContract(root, realm) {
     const localFactory = observe(counter.cancelRawValues(localId), () => counts(localId));
     cancelled(await finishCleanup(localId, localFactory), 'local factory cancels raw !Send stream before delivery');
     assert(counts(localId).polls === 0 && counts(localId).dropped === 1, 'undelivered raw local stream never polled');
-    open(owner, 8); await counter.close(); counter.dispose(); await component.close(); component.dispose();
+    open(owner, 8); await counter.close(); releaseReference(counter); await component.close(); releaseReference(component);
   });
   await test('s03-local-raw-stream-owner-scope-and-trait', async () => {
     const component = api.LocalComponent.new(1), owner = nextId(), counter = await api.OwnerCounter.new(component, owner, 50);
@@ -622,7 +624,7 @@ export async function runContract(root, realm) {
       assert(values[0] === null && values.length === 2, `local ${method} keeps Item Option`);
       assert(counts(id).dropped === 1 && counts(id).cleaned === 1, 'owner EOF cleanup acknowledged');
     }
-    open(owner, 8); await counter.close(); counter.dispose(); await component.close(); component.dispose();
+    open(owner, 8); await counter.close(); releaseReference(counter); await component.close(); releaseReference(component);
   });
   await test('s03-local-pending-stream-return-owner-cleanup', async () => {
     const component = api.LocalComponent.new(1), owner = nextId(), id = nextId(), counter = await api.OwnerCounter.new(component, owner, 60);
@@ -631,7 +633,7 @@ export async function runContract(root, realm) {
     const closing = observe(stream.return(), () => counts(id));
     assert((await finishCleanup(id, closing)).ok, 'local subscription cleanup acknowledged');
     cancelled(await next.result, 'local pending next');
-    open(owner, 8); await counter.close(); counter.dispose(); await component.close(); component.dispose();
+    open(owner, 8); await counter.close(); releaseReference(counter); await component.close(); releaseReference(component);
   });
   await test('s03-local-stream-cancel-owner-close-waits-cleanup', async () => {
     const component = api.LocalComponent.new(1), owner = nextId(), id = nextId(), counter = await api.OwnerCounter.new(component, owner, 60);
@@ -645,7 +647,7 @@ export async function runContract(root, realm) {
     cancelled(await finishCleanup(id, closing), 'cancelled owner close with live stream');
     assert((await other.result).ok && other.atSettlement.cleaned === 1, 'other owner close waits same stream cleanup');
     cancelled(await next.result, 'owner closes pending stream after cleanup');
-    await stream.return(); counter.dispose(); component.dispose();
+    await stream.return(); releaseReference(counter); releaseReference(component);
   });
   await test('r1-infallible-result-value-shapes', async () => {
     assert(api.infallibleValue(81) === 81, 'sync Result value');
@@ -657,7 +659,7 @@ export async function runContract(root, realm) {
     for (const method of ['new', 'newArc', 'newFuture']) {
       const object = await api.ResultConstructed[method](84);
       assert(object.value() === 84, `${method} infallible Result constructor keeps Self/Arc conversion`);
-      object.dispose();
+      releaseReference(object);
     }
   });
   await test('r1-infallible-result-stream-shapes', async () => {
@@ -688,7 +690,7 @@ export async function runContract(root, realm) {
     const service = api.StreamService.new();
     for (const method of ['echo', 'echoAsync']) {
       const ack = deferred(), closed = deferred(); let pulls = 0, returning = 0, closing = 0, cleaned = 0;
-      const input = root.session.createInputStream({
+      const input = session.createInputStream({
         async next() { pulls++; return { done: false, value: 100 + pulls }; },
         async cancel() { returning++; await ack.promise; },
       }, { async onClose() { closing++; await closed.promise; cleaned++; } });
@@ -709,7 +711,7 @@ export async function runContract(root, realm) {
     }
     for (const method of ['echoFail', 'echoCancel']) {
       const ack = deferred(); let pulls = 0, returning = 0, cleaned = 0;
-      const input = root.session.createInputStream({
+      const input = session.createInputStream({
         async next() { pulls++; return { done: false, value: 1 }; },
         async cancel() { returning++; await ack.promise; cleaned++; },
       });
@@ -721,10 +723,10 @@ export async function runContract(root, realm) {
       if (method === 'echoCancel') cancelled(result, 'cancelled echo factory');
       else assert(!result.ok && result.error instanceof api.FixtureError && result.error.variant === 'Factory', 'echo factory error stays independent');
     }
-    service.dispose();
+    releaseReference(service);
   });
   assert(cases.length === 44 && cases.filter(name => name.startsWith('s03-')).length === 13 && cases.filter(name => name.startsWith('r1-')).length === 4,
     `complete S01/S02/S03/S05 matrix: ${cases.length}`);
-  await deadline(root.close(), `${realm} final session cleanup`);
+  await deadline(platform.close(), `${realm} final session cleanup`);
   return { realm, cases, status: 'passed' };
 }

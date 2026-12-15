@@ -63,6 +63,7 @@ function checkDomain(error) {
   return true;
 }
 let expectedWire = wire;
+let echoResult;
 let callbackError = declared;
 let streamError = wire;
 let sourceClosed = false;
@@ -71,7 +72,7 @@ const backend = {
   invokeSync(id, args) {
     if (id === 0) {
       assert.deepEqual(args[0], expectedWire, "lower must visit nested fields");
-      return new ark.ArkValueResult(args[0]);
+      return echoResult ?? new ark.ArkValueResult(args[0]);
     }
     if (id === 7) return new ark.ArkValueResult(21);
     if (id === 10) return failureResult();
@@ -131,6 +132,13 @@ const source = {
   const closed = api.echo(callbackError);
   assert.equal(closed.variant, "Closed");
   assert.equal(closed.data, null);
+  // A native exception carries its fieldless variant as a string even
+  // when the same operation returns the mixed error type as a tagged value.
+  echoResult = new ark.ArkErrorResult({errorName: "Failure", message: "native closed", variant: "Closed", data: "Closed"});
+  assert.throws(() => api.echo(callbackError), error =>
+    error instanceof Failure && error.message === "native closed" && error.variant === "Closed" && error.data === null);
+  echoResult = new ark.ArkValueResult("Closed");
+  assert.throws(() => api.echo(callbackError), {errorName: "UniffiRecordField"});
   assert.equal(await api.acceptService(observer, source), "checked");
   const closedStep = await api.events().next();
   assert.equal(closedStep.error.data, null);

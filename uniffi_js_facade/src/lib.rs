@@ -3609,6 +3609,7 @@ import { BackendSession } from './Index';
         };
         ast.operations[0].arguments[0].ty = failure.clone();
         ast.operations[0].return_type = Some(failure.clone());
+        ast.operations[0].throws = Some(key(&component, "Failure"));
         for operation in &mut ast.operations {
             if [3, 5, 11].contains(&operation.id.index()) {
                 operation.throws = Some(key(&component, "Failure"));

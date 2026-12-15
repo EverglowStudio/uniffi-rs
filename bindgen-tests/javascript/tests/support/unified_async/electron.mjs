@@ -21,8 +21,7 @@ try {
   const result = await deadline(window.evaluate(async (directory) => {
     if (!(globalThis instanceof Window) || typeof globalThis.require !== 'undefined' || !window.__uniffiBackend) throw new Error('expected isolated Electron renderer with generated preload');
     const { runContract } = await import(`${directory}/contract.mjs`);
-    const root = await import(`${directory}/generated/electron/index.js`);
-    return runContract(root, 'electron-renderer');
+    return runContract('electron', 'electron-renderer');
   }, pathToFileURL(directory).href), 'Electron renderer suite', 60000);
   assert(errors.length === 0, `Electron page errors: ${errors.join('\n')}`);
   console.log(JSON.stringify(result));
