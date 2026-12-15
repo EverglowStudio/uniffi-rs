@@ -66,7 +66,7 @@ def main():
     lang = "kotlin" if args.platform == "android" else "swift"
     with tempfile.TemporaryDirectory() as bindings:
         subprocess.run([args.generator, "generate", "-l", lang, "--metadata-no-deps", "--no-format",
-                        "--manifest-path", args.manifest_path, "--out-dir", bindings, library], check=True)
+                        "--out-dir", bindings, library], cwd=args.manifest_path.parent, check=True)
         subprocess.run([sys.executable, "-B", Path(__file__).with_name("run.py"), args.platform,
                         "--device", args.device, "--bindings", bindings, "--library", library,
                         "--example", args.example], check=True)
