@@ -12,22 +12,26 @@ We've also [documentation on the internals of how this works](internals/async-ov
 
 ## Shared Rust async runtime
 
-This fork uses the sibling `rust-runtime` crate for task spawning, local
+This fork uses the `rust-runtime` crate for task spawning, local
 executors, cancellation contexts, timers and local stream ownership.
 `uniffi/async-runtime` connects the FFI call and stream drivers to that crate.
 It is enabled by default and by `macro-scaffolding`. Backends with their own
 scaffolding must enable it too, as the Kotlin JNI runtime does. The lower-level
 `uniffi_core` crate can still be built without this integration.
 
-Keep the two checkouts side by side. If your application also uses the Rust
-runtime directly, point it to the same checkout. Each copy of the runtime has
-its own thread-local storage for `rust_runtime::current_context()`. For a third
-sibling application, add these dependencies to its Cargo manifest.
+Cargo fetches the runtime from the Git revision pinned in this fork's root
+`Cargo.toml`. Applications that use only UniFFI need no additional dependency.
+If you call `rust_runtime` directly, copy the `rust-runtime` entry from
+`[workspace.dependencies]` at your UniFFI revision into your own manifest.
+Keep both `git` and the full `rev` identical. Each separate Cargo source has
+its own thread-local storage for `rust_runtime::current_context()`, even when
+the source files contain identical code.
 
-```toml
-[dependencies]
-uniffi = { path = "../uniffi-rs/uniffi" }
-rust-runtime = { path = "../rust-runtime" }
+Run this command from your application to check the resolved dependency tree.
+Both application code and `uniffi_core` should use a single runtime package.
+
+```sh
+cargo tree -i rust-runtime
 ```
 
 Free functions and inherent methods keep their original Rust signatures. The
@@ -61,7 +65,9 @@ portable native-only bounds. WASM tasks and streams remain in their Window or
 Dedicated Worker instance; these markers do not transfer a JS value between
 realms or create a worker pool.
 
-For Rust calls managed by `CallContext::run`, `Run<F>` stores its business
+Use `CallContext::default()` for an independent call. It creates a cancellation
+token on demand. Use `CallContext::new(token)` to share an existing cancellation
+signal. For Rust calls managed by `CallContext::run`, `Run<F>` stores its business
 Future in place and implements `Unpin` when `F` does. Ordinary `.await` needs
 no additional boxing. If you poll a call manually, pin it first and retain that
 pin for subsequent polls. End the owning scope, or use an owning
@@ -89,8 +95,9 @@ For a release that can fail, register a future returning `Result<(), E>` with
 through `wait_cleanup()` after all releases finish. Reports require a `Send + Sync`
 error on every target. The WASM cleanup future may still capture local state
 such as `Rc`. A cleanup panic takes
-precedence on targets that support unwinding. `wait_closed()` keeps its
-drain and panic contract. Use `wait_cleanup()` to check an acknowledgement.
+precedence on targets that support unwinding. `wait_closed()` waits for the
+drain and checks for panics. It ignores errors reported by
+`defer_cleanup_result`. Use `wait_cleanup()` when the caller needs those errors.
 
 `TaskHandle::wait()` consumes the handle and returns the ordinary task result.
 Use `wait_outcome()` for the task result and the separate cleanup result. For

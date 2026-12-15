@@ -221,9 +221,7 @@ fn with_registry<T: 'static, E: 'static, R>(
 }
 
 #[cfg(feature = "async-runtime")]
-use rust_runtime::{
-    current_context, BoxFuture, CallContext, CancellationToken, CleanupFailed, Run, TaskError,
-};
+use rust_runtime::{current_context, BoxFuture, CallContext, CleanupFailed, Run, TaskError};
 
 #[cfg(feature = "async-runtime")]
 type StreamSlot<T, E> = Arc<Mutex<Poll<Option<Result<T, E>>>>>;
@@ -342,7 +340,7 @@ impl<T, E> RustStream<T, E> {
         E: UniffiCompatibleStreamValue,
     {
         #[cfg(feature = "async-runtime")]
-        let context = CallContext::new(CancellationToken::new());
+        let context = CallContext::default();
         #[cfg(feature = "async-runtime")]
         let key = NEXT_STREAM_HANDLE.fetch_add(2, Ordering::Relaxed);
         #[cfg(feature = "async-runtime")]
@@ -535,7 +533,7 @@ impl<T, E> Future for RustStreamNext<T, E> {
             // include its asynchronous release in that subscription's cleanup.
             #[cfg(feature = "async-runtime")]
             if let Poll::Ready(Some(value)) = polled {
-                let delivery = CallContext::new(CancellationToken::new());
+                let delivery = CallContext::default();
                 let dropped = delivery.run(async move {
                     drop(value);
                 });
@@ -815,6 +813,8 @@ async fn wait_stream_closed(context: CallContext, key: u64) -> Result<(), Cleanu
 /// Close and wait until the Stream destructor and registered cleanup finish.
 /// Concurrent/repeated close is idempotent. Dropping a started waiter hands its
 /// confirmation to the current CallContext (or the current executor).
+/// This follows [`CallContext::wait_closed`]. Cleanup panics fail the close.
+/// Errors reported by `defer_cleanup_result` belong to [`CallContext::wait_cleanup`].
 #[cfg(feature = "async-runtime")]
 pub async fn rust_stream_close_async<T, E>(
     registry: &'static RustStreamRegistry<T, E>,

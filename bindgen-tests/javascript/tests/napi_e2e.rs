@@ -1521,14 +1521,9 @@ fn host_crates_napi_runs_fallible_async_callback_fixture() {
     let target_dir = shared_cargo_target_dir("native");
     let _target_lock = shared_cargo_target_lock("native");
 
-    let cargo_toml = std::fs::read_to_string(&manifest).unwrap();
-    assert!(
-        cargo_toml.contains("async-trait = \"0.1\"")
-            && cargo_toml
-                .contains("napi = { git = \"https://github.com/EverglowStudio/napi-rs.git\"")
-            && cargo_toml.contains("rev = \"b97cdf72ea8f602079ed161de6eb6745b14540b2\""),
-        "napi host crate template should keep async-trait + the pinned N-API fork:\n{cargo_toml}"
-    );
+    let cargo: toml::Table = toml::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+    assert_eq!(cargo["dependencies"]["async-trait"].as_str(), Some("0.1"));
+    assert_engine_source(&cargo["dependencies"]["napi"], "napi_uniffi_engine");
 
     let build = run_cargo_build(&manifest, &[], &target_dir)
         .expect("cargo build is required for the fallible async-callback N-API fixture");

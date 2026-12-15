@@ -2,10 +2,11 @@
 
 UniFFI is a toolkit for building cross-platform software components in Rust.
 
-This fork expects a sibling `rust-runtime` checkout next to `uniffi-rs`.
-Use that same checkout for applications that depend directly on the runtime
-so FFI calls and business code share cancellation and cleanup. See the
-[async integration guide](docs/manual/src/futures.md).
+Cargo fetches this fork's pinned [Rust runtime](https://github.com/EverglowStudio/rust-runtime)
+when you build UniFFI with async support. If your application also depends on
+`rust-runtime` directly, use the same Git URL and revision. The
+[async integration guide](docs/manual/src/futures.md) explains how to check
+that FFI calls and application code share cancellation and cleanup.
 
 For the impatient, see [**the UniFFI user guide**](https://mozilla.github.io/uniffi-rs/)
 or [**the UniFFI examples**](https://github.com/mozilla/uniffi-rs/tree/main/examples#example-uniffi-components).

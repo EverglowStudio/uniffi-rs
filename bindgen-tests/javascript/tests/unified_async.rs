@@ -122,15 +122,76 @@ fn run_realm(
     }
 }
 
+fn workspace_runtime() -> &'static toml::Value {
+    static WORKSPACE: std::sync::LazyLock<toml::Table> =
+        std::sync::LazyLock::new(|| toml::from_str(include_str!("../../../Cargo.toml")).unwrap());
+    &WORKSPACE["workspace"]["dependencies"]["rust-runtime"]
+}
+
+fn fixture_manifest() -> String {
+    // This temporary package is its own workspace. Match UniFFI's source
+    // exactly so business code sees the call context installed by the bridge.
+    let runtime = workspace_runtime();
+    let uniffi = workspace_root().join("uniffi");
+    format!(
+        r#"[package]
+name = "{PACKAGE}"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+rust-runtime = {runtime}
+uniffi = {{ path = {uniffi:?}, features = ["async-runtime", "tokio", "default-async-runtime-tokio", "wasm-unstable-single-threaded"] }}
+futures-util = "0.3"
+async-trait = "0.1"
+
+[workspace]
+resolver = "3"
+"#
+    )
+}
+
+fn assert_single_runtime(lockfile: &str) {
+    let runtime = workspace_runtime();
+    let git = runtime["git"].as_str().unwrap();
+    let rev = runtime["rev"].as_str().unwrap();
+    assert!(rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()));
+    let expected = format!("git+{git}?rev={rev}#{rev}");
+    let lock: toml::Table = toml::from_str(lockfile).unwrap();
+    let sources = lock["package"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|package| package["name"].as_str() == Some("rust-runtime"))
+        .map(|package| package.get("source").and_then(toml::Value::as_str))
+        .collect::<Vec<_>>();
+    assert_eq!(sources, [Some(expected.as_str())]);
+}
+
+#[test]
+fn standalone_async_fixture_matches_the_workspace_and_ohos_runtime() {
+    let fixture: toml::Table = toml::from_str(&fixture_manifest()).unwrap();
+    let runtime = &fixture["dependencies"]["rust-runtime"];
+    assert_eq!(runtime, workspace_runtime());
+    assert!(runtime.get("path").is_none());
+    for lock in [
+        include_str!("../../../Cargo.lock"),
+        include_str!("../../../uniffi/tests/fixtures/ohos-public-core/Cargo.lock"),
+    ] {
+        assert_single_runtime(lock);
+    }
+}
+
 fn build(manifest: &Utf8PathBuf, target: &Utf8PathBuf, wasm: bool, logs: &Path, label: &str) {
     // Each retained temporary package owns a lockfile; resolve it once, then
     // every actual compilation is locked and denies warnings.
-    if !manifest.parent().unwrap().join("Cargo.lock").exists() {
-        fs::copy(
-            workspace_root().join("Cargo.lock"),
-            manifest.parent().unwrap().join("Cargo.lock"),
-        )
-        .unwrap();
+    let lock = manifest.parent().unwrap().join("Cargo.lock");
+    if !lock.exists() {
+        fs::copy(workspace_root().join("Cargo.lock"), &lock).unwrap();
         run(
             Command::new("cargo")
                 .args([
@@ -146,6 +207,7 @@ fn build(manifest: &Utf8PathBuf, target: &Utf8PathBuf, wasm: bool, logs: &Path, 
             180,
         );
     }
+    assert_single_runtime(&fs::read_to_string(&lock).unwrap());
     let mut command = Command::new("cargo");
     command
         .args(["build", "--locked", "--manifest-path"])
@@ -186,24 +248,7 @@ fn unified_async_real_cross_end() {
     let root = Utf8PathBuf::from_path_buf(run_dir).unwrap();
     let crate_dir = root.join(PACKAGE);
     fs::create_dir_all(crate_dir.join("src")).unwrap();
-    fs::write(crate_dir.join("Cargo.toml"), format!(r#"[package]
-name = "{PACKAGE}"
-version = "0.0.0"
-edition = "2021"
-publish = false
-
-[lib]
-crate-type = ["rlib", "cdylib"]
-
-[dependencies]
-rust-runtime = {{ path = {:?} }}
-uniffi = {{ path = {:?}, features = ["async-runtime", "tokio", "default-async-runtime-tokio", "wasm-unstable-single-threaded"] }}
-futures-util = "0.3"
-async-trait = "0.1"
-
-[workspace]
-resolver = "3"
-"#, workspace_root().join("../rust-runtime").as_str(), workspace_root().join("uniffi").as_str())).unwrap();
+    fs::write(crate_dir.join("Cargo.toml"), fixture_manifest()).unwrap();
     fs::write(
         crate_dir.join("src/lib.rs"),
         include_str!("support/unified_async/fixture.rs"),

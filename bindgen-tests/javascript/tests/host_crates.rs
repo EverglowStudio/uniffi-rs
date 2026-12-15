@@ -48,15 +48,13 @@ fn package_root_emits_required_host_crate_tree() {
         );
     }
     let generated: toml::Table = toml::from_str(&wasm_toml).unwrap();
-    let manifest: toml::Table = toml::from_str(include_str!(
-        "../../../uniffi_bindgen_javascript/Cargo.toml"
-    )).unwrap();
-    let engine = &manifest["dependencies"]["wasm_bindgen_uniffi_engine"];
-    for key in ["git", "rev"] {
-        assert_eq!(generated["dependencies"]["wasm-bindgen-uniffi-engine"][key], engine[key]);
-        for name in ["wasm-bindgen", "wasm-bindgen-futures", "js-sys"] {
-            assert_eq!(generated["patch"]["crates-io"][name][key], engine[key]);
-        }
+    let engine = "wasm_bindgen_uniffi_engine";
+    assert_engine_source(
+        &generated["dependencies"]["wasm-bindgen-uniffi-engine"],
+        engine,
+    );
+    for name in ["wasm-bindgen", "wasm-bindgen-futures", "js-sys"] {
+        assert_engine_source(&generated["patch"]["crates-io"][name], engine);
     }
     assert!(
         wasm_toml.contains("arithmetical = { package = \"uniffi-example-arithmetic\", path ="),
@@ -75,6 +73,14 @@ fn package_root_emits_required_host_crate_tree() {
     );
 
     let napi_toml = std::fs::read_to_string(host_dir.join("napi/Cargo.toml")).unwrap();
+    let napi: toml::Table = toml::from_str(&napi_toml).unwrap();
+    for name in ["napi", "napi-derive", "napi-uniffi-engine"] {
+        assert_engine_source(&napi["dependencies"][name], "napi_uniffi_engine");
+    }
+    assert_engine_source(
+        &napi["build-dependencies"]["napi-build"],
+        "napi_uniffi_engine",
+    );
     assert!(napi_toml.contains("name = \"uniffi-example-arithmetic-uniffi-js-host\""));
     assert!(napi_toml.contains("name = \"uniffi_example_arithmetic_uniffi_js_host\""));
     assert!(napi_toml.contains("crate-type = [\"cdylib\"]"));
@@ -150,31 +156,40 @@ fn emits_ohos_host_crate_when_harmony_is_requested() {
         "harmony-only generation must not emit wasm host crate"
     );
 
-    let toml = std::fs::read_to_string(host_dir.join("ohos/Cargo.toml")).unwrap();
-    for required in [
-        "name = \"uniffi-example-arithmetic-uniffi-js-host\"",
-        "name = \"uniffi_example_arithmetic_uniffi_js_host\"",
-        "napi-ohos = { git = \"https://github.com/EverglowStudio/ohos-rs.git\", rev = \"ac48b791650c3ab994f86a88dfa0996e8fb2a57f\", package = \"napi-ohos\", default-features = false, features = [\"napi8\", \"tokio_rt\"] }",
-        "napi-derive-ohos = { git = \"https://github.com/EverglowStudio/ohos-rs.git\", rev = \"ac48b791650c3ab994f86a88dfa0996e8fb2a57f\", package = \"napi-derive-ohos\", features = [\"strict\", \"type-def\"] }",
-        "napi-ohos-uniffi-engine = { git = \"https://github.com/EverglowStudio/ohos-rs.git\", rev = \"ac48b791650c3ab994f86a88dfa0996e8fb2a57f\" }",
-        "napi-build-ohos = { git = \"https://github.com/EverglowStudio/ohos-rs.git\", rev = \"ac48b791650c3ab994f86a88dfa0996e8fb2a57f\", package = \"napi-build-ohos\" }",
-        "[workspace]",
-    ] {
-        assert!(
-            toml.contains(required),
-            "OHOS Cargo.toml missing `{required}`:\n{toml}"
-        );
-    }
-    assert!(
-        !toml.contains("napi-derive-backend-ohos"),
-        "OHOS host must not add an independent type-definition backend:\n{toml}"
+    let text = std::fs::read_to_string(host_dir.join("ohos/Cargo.toml")).unwrap();
+    let cargo: toml::Table = toml::from_str(&text).unwrap();
+    assert_eq!(
+        cargo["package"]["name"].as_str(),
+        Some("uniffi-example-arithmetic-uniffi-js-host")
     );
-    for forbidden in ["/Users/frain/Developer/refer/uni/ohos-rs", "ohos-rs/crates"] {
-        assert!(
-            !toml.contains(forbidden),
-            "default OHOS host crate must not use local ohos-rs path deps `{forbidden}`:\n{toml}"
-        );
+    assert_eq!(
+        cargo["lib"]["name"].as_str(),
+        Some("uniffi_example_arithmetic_uniffi_js_host")
+    );
+    assert!(cargo.contains_key("workspace"));
+    let deps = &cargo["dependencies"];
+    let engine = "napi_ohos_uniffi_engine";
+    for name in ["napi-ohos", "napi-derive-ohos"] {
+        assert_engine_source(&deps[name], engine);
+        assert_eq!(deps[name]["package"].as_str(), Some(name));
     }
+    assert_engine_source(&deps["napi-ohos-uniffi-engine"], engine);
+    let build = &cargo["build-dependencies"]["napi-build-ohos"];
+    assert_engine_source(build, engine);
+    assert_eq!(build["package"].as_str(), Some("napi-build-ohos"));
+    assert_eq!(deps["napi-ohos"]["default-features"].as_bool(), Some(false));
+    assert_eq!(
+        deps["napi-ohos"]["features"],
+        toml::Value::try_from(["napi8", "tokio_rt"]).unwrap()
+    );
+    assert_eq!(
+        deps["napi-derive-ohos"]["features"],
+        toml::Value::try_from(["strict", "type-def"]).unwrap()
+    );
+    assert!(
+        !text.contains("napi-derive-backend-ohos"),
+        "OHOS host must not add an independent type-definition backend:\n{text}"
+    );
     let build_rs = std::fs::read_to_string(host_dir.join("ohos/build.rs")).unwrap();
     assert!(build_rs.contains("napi_build_ohos::setup"));
     let lib_rs = std::fs::read_to_string(host_dir.join("ohos/src/lib.rs")).unwrap();
@@ -321,6 +336,36 @@ fn host_crates_wasm_links_one_bindgen_source() {
 // ---------------------------------------------------------------------
 // Host-crate flavor gating.
 // ---------------------------------------------------------------------
+
+#[test]
+fn hyphenated_alias_resolves_to_the_same_uniffi_in_every_host() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hosts = generate_synthetic_gated(
+        &tmp.path().canonicalize().unwrap(),
+        vec![
+            FlavorTarget::Wasm,
+            FlavorTarget::Napi,
+            FlavorTarget::Harmony,
+        ],
+    );
+    for flavor in ["wasm", "napi", "ohos"] {
+        let root = hosts.join(flavor);
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        let manifest: toml::Table = toml::from_str(&manifest).unwrap();
+        let deps = &manifest["dependencies"];
+        assert!(deps.get("public-ffi").is_none());
+        assert!(deps.get("rust-runtime").is_none());
+        let uniffi = &deps["uniffi"];
+        assert_eq!(uniffi["package"].as_str(), Some("uniffi"));
+        assert_eq!(
+            root.join(uniffi["path"].as_str().unwrap())
+                .canonicalize_utf8()
+                .unwrap(),
+            workspace_root().join("uniffi")
+        );
+        assert_eq!(uniffi["features"][0].as_str(), Some("async-runtime"));
+    }
+}
 
 #[test]
 fn wasm_flavor_gates_napi_host() {
@@ -780,9 +825,33 @@ pub fn write_synthetic_core_crate(root: &std::path::Path) -> (Utf8PathBuf, Utf8P
     let core = root.join("tiny_core");
     let src = core.join("src");
     std::fs::create_dir_all(&src).unwrap();
+    // Cargo exposes the alias as `public-ffi` in the manifest and `public_ffi`
+    // on the resolved dependency edge.
     std::fs::write(
         core.join("Cargo.toml"),
-        format!("[package]\nname = \"tiny-core\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[lib]\nname = \"tiny\"\ncrate-type = [\"lib\"]\n\n[dependencies]\nuniffi = {{ path = {:?} }}\n\n[target.'cfg(target_arch = \"wasm32\")'.dependencies]\nwasm-bindgen = \"0.2.126\"\njs-sys = \"0.3.103\"\n\n[workspace]\nresolver = \"3\"\n", workspace_root().join("uniffi").as_str()),
+        format!(
+            r#"[package]
+name = "tiny-core"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "tiny"
+crate-type = ["lib"]
+
+[dependencies]
+public-ffi = {{ package = "uniffi", path = {:?} }}
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2.126"
+js-sys = "0.3.103"
+
+[workspace]
+resolver = "3"
+"#,
+            workspace_root().join("uniffi").as_str()
+        ),
     )
     .unwrap();
     std::fs::write(

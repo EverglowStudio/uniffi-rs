@@ -14,7 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
-use cargo_metadata::{CargoOpt, DependencyKind, MetadataCommand, Package, PackageId, TargetKind};
+use cargo_metadata::{
+    CargoOpt, Dependency, DependencyKind, MetadataCommand, Package, PackageId, TargetKind,
+};
 use uniffi_js_abi::{ComponentId, PublicTarget};
 use uniffi_js_engine_schema::{RustCallTarget, RustPath};
 
@@ -608,8 +610,12 @@ fn engine_source(flavor: &str) -> Result<(&'static str, &'static str)> {
     };
     let dep = &MANIFEST["dependencies"][name];
     Ok((
-        dep.get("git").and_then(toml::Value::as_str).context("engine git source")?,
-        dep.get("rev").and_then(toml::Value::as_str).context("engine revision")?,
+        dep.get("git")
+            .and_then(toml::Value::as_str)
+            .context("engine git source")?,
+        dep.get("rev")
+            .and_then(toml::Value::as_str)
+            .context("engine revision")?,
     ))
 }
 
@@ -865,32 +871,44 @@ fn resolved_direct_normal_packages<'a>(
         .iter()
         .filter(|dep| dep.kind == DependencyKind::Normal)
     {
-        let source_key = rust_crate_key(dependency.rename.as_deref().unwrap_or(&dependency.name));
-        let matches = root_node
-            .deps
-            .iter()
-            .filter(|node| {
-                node.dep_kinds
-                    .iter()
-                    .any(|kind| kind.kind == DependencyKind::Normal)
-                    && rust_crate_key(&node.name) == source_key
-            })
-            .filter_map(|node| {
-                metadata
-                    .packages
-                    .iter()
-                    .find(|package| package.id == node.pkg && package.name == dependency.name)
-            })
-            .collect::<Vec<_>>();
-        if matches.len() > 1 {
-            bail!(
-                "dependency `{}` resolves to multiple package IDs",
-                dependency.name
-            );
+        if let Some(package) = resolved_normal_package(metadata, root_node, dependency)? {
+            result.push(package);
         }
-        result.extend(matches);
     }
     Ok(result)
+}
+
+fn resolved_normal_package<'a>(
+    metadata: &'a cargo_metadata::Metadata,
+    root_node: &cargo_metadata::Node,
+    dependency: &Dependency,
+) -> Result<Option<&'a Package>> {
+    // Cargo uses the Rust crate identifier on the edge, including for aliases.
+    let key = rust_crate_key(dependency.rename.as_deref().unwrap_or(&dependency.name));
+    let mut matches = root_node
+        .deps
+        .iter()
+        .filter(|edge| {
+            edge.name == key
+                && edge
+                    .dep_kinds
+                    .iter()
+                    .any(|kind| kind.kind == DependencyKind::Normal)
+        })
+        .filter_map(|edge| {
+            metadata
+                .packages
+                .iter()
+                .find(|package| package.id == edge.pkg && package.name == dependency.name)
+        });
+    let package = matches.next();
+    if matches.next().is_some() {
+        bail!(
+            "dependency `{}` resolves to multiple package IDs",
+            dependency.name
+        );
+    }
+    Ok(package)
 }
 
 fn planned_root_dependency(package: &Package) -> Result<PlannedPackageDependency> {
@@ -1002,20 +1020,9 @@ fn resolve_uniffi_dependency(
     let root_node = metadata
         .resolve
         .as_ref()
-        .and_then(|resolve| resolve.nodes.iter().find(|node| node.id == package.id));
-    let resolved = root_node
-        .into_iter()
-        .flat_map(|node| node.deps.iter())
-        .filter(|node_dep| {
-            node_dep
-                .dep_kinds
-                .iter()
-                .any(|kind| kind.kind == DependencyKind::Normal)
-                && (node_dep.name == dependency.rename.as_deref().unwrap_or(&dependency.name)
-                    || node_dep.name == dependency.name)
-        })
-        .filter_map(|node_dep| metadata.packages.iter().find(|pkg| pkg.id == node_dep.pkg))
-        .next()
+        .and_then(|resolve| resolve.nodes.iter().find(|node| node.id == package.id))
+        .context("Cargo resolve graph has no root node")?;
+    let resolved = resolved_normal_package(metadata, root_node, dependency)?
         .context("Cargo metadata did not resolve the normal UniFFI dependency")?;
     let package_name = resolved.name.to_string();
     // Package sources include the exact resolved commit. Dependency declarations
@@ -1355,7 +1362,10 @@ mod tests {
         let manifest: toml::Table = toml::from_str(&output).unwrap();
         let registry = manifest["patch"]["crates-io"].as_table().unwrap();
         assert_eq!(registry.len(), 4);
-        assert_eq!(registry["wasm-bindgen"]["rev"].as_str(), Some(engine_source("wasm").unwrap().1));
+        assert_eq!(
+            registry["wasm-bindgen"]["rev"].as_str(),
+            Some(engine_source("wasm").unwrap().1)
+        );
     }
 
     #[test]
@@ -1386,7 +1396,10 @@ mod tests {
         let registry = sources["crates-io"].as_table().unwrap();
         assert_eq!(registry.len(), 3);
         for name in ["wasm-bindgen", "wasm-bindgen-futures", "js-sys"] {
-            assert_eq!(registry[name]["rev"].as_str(), Some(engine_source("wasm").unwrap().1));
+            assert_eq!(
+                registry[name]["rev"].as_str(),
+                Some(engine_source("wasm").unwrap().1)
+            );
             assert_eq!(
                 registry[name]["git"].as_str(),
                 Some("https://github.com/EverglowStudio/wasm-bindgen.git")

@@ -81,7 +81,7 @@ use super::{
 };
 use crate::{try_rust_call, FfiDefault, LiftArgsError, RustCallResult, RustCallStatus};
 #[cfg(feature = "async-runtime")]
-use rust_runtime::{current_context, CallContext, CancellationToken, Run};
+use rust_runtime::{current_context, CallContext, Run};
 #[cfg(not(feature = "async-runtime"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
@@ -178,7 +178,7 @@ pin_project_lite::pin_project! {
             }
             #[cfg(feature = "async-runtime")]
             if let Some(Ok(value)) = this.result.take() {
-                let delivery = CallContext::new(CancellationToken::new());
+                let delivery = CallContext::default();
                 let discard = delivery.run(async move {
                     drop(value);
                 });
@@ -319,7 +319,7 @@ where
         UT: 'static,
     {
         #[cfg(feature = "async-runtime")]
-        let context = CallContext::new(CancellationToken::new());
+        let context = CallContext::default();
         Self {
             future: Mutex::new(Some(wrap(WrappedFuture {
                 #[cfg(feature = "async-runtime")]

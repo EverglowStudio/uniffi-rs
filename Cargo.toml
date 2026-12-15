@@ -102,5 +102,5 @@ members = [
 resolver = "2"
 
 [workspace.dependencies]
-rust-runtime = { path = "../rust-runtime" }
+rust-runtime = { git = "https://github.com/EverglowStudio/rust-runtime.git", rev = "c126e7beb5703ac307e087b0f3cb75b9c0ac92f0" }
 uniffi = { path = "./uniffi", version = "0.32" }

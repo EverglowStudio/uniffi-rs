@@ -26,6 +26,23 @@ pub fn workspace_root() -> Utf8PathBuf {
     manifest.join("../..").canonicalize_utf8().unwrap()
 }
 
+/// Each generated host must use the exact Git source used to build its engine.
+pub fn assert_engine_source(dependency: &toml::Value, engine: &str) {
+    static GENERATOR: std::sync::LazyLock<toml::Table> = std::sync::LazyLock::new(|| {
+        toml::from_str(include_str!(
+            "../../../../uniffi_bindgen_javascript/Cargo.toml"
+        ))
+        .unwrap()
+    });
+    let expected = &GENERATOR["dependencies"][engine];
+    for key in ["git", "rev"] {
+        assert_eq!(dependency[key], expected[key], "{engine} {key}");
+    }
+    for key in ["path", "branch", "tag"] {
+        assert!(dependency.get(key).is_none(), "{engine} supplied {key}");
+    }
+}
+
 /// Stable Cargo target roots shared by the layered JavaScript integration
 /// suites.  Temporary fixture source trees remain isolated; only Cargo's
 /// dependency and fingerprint cache is reused.  The caller chooses a target

@@ -1763,6 +1763,7 @@ checksum = "e5ea92a5b6195c6ef2a0295ea818b312502c6fc94dde986c5553242e18fd4ce2"
 [[package]]
 name = "rust-runtime"
 version = "0.1.0"
+source = "git+https://github.com/EverglowStudio/rust-runtime.git?rev=c126e7beb5703ac307e087b0f3cb75b9c0ac92f0#c126e7beb5703ac307e087b0f3cb75b9c0ac92f0"
 dependencies = [
  "async-compat",
  "futures-channel",

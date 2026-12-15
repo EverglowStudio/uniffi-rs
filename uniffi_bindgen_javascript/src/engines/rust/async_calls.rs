@@ -99,7 +99,7 @@ pub(super) fn registry(managed_calls: bool) -> TokenStream {
             }
             fn __uniffi_start_call(id: f64) -> __UniffiCallLease {
                 let id = __uniffi_call_key(id);
-                let context = ::uniffi::deps::CallContext::new(Default::default());
+                let context = ::uniffi::deps::CallContext::default();
                 let cancelled = __uniffi_with_calls(|calls| {
                     use ::std::collections::hash_map::Entry;
                     match calls.calls.entry(id) {

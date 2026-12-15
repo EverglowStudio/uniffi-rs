@@ -513,12 +513,27 @@ mod lifecycle {
 
     #[test]
     fn cancellation_waits_for_business_drop_and_cleanup() {
+        check_cancel_cleanup(|future, _| future.cancel());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn token_requested_after_first_pending_poll_wakes_the_ffi_continuation() {
+        check_cancel_cleanup(|_, context| {
+            let token = context.cancellation_token();
+            std::thread::spawn(move || token.cancel()).join().unwrap();
+        });
+    }
+
+    fn check_cancel_cleanup(cancel: impl FnOnce(&RustFuture<u32>, rust_runtime::CallContext)) {
         let (resource, gate) = guard();
         let dropped = resource.dropped.clone();
         let cleaned = resource.cleaned.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
         let future = Arc::new(RustFuture::<u32>::new(
             async move {
                 let _resource = resource;
+                sender.send(current_context().unwrap()).unwrap();
                 std::future::pending::<()>().await;
                 Ok(7u32)
             },
@@ -526,7 +541,7 @@ mod lifecycle {
         ));
         let waiting = observe(&future);
         assert_eq!(waiting.get(), None);
-        future.cancel();
+        cancel(&future, receiver.try_recv().unwrap());
         assert_eq!(waiting.get(), Some(&RustFuturePoll::Wake));
         let cleaning = observe_pending(&future);
         assert_eq!(
