@@ -91,12 +91,19 @@ private class MockFuture {
     }
     suspend fun call(): Int = uniffiRustCallAsync(
         1L, ::poll, ::cancel,
-        { _, status ->
+        completeAndFreeFunc = { handle, status ->
+            check(handle == 1L)
             completes.incrementAndGet()
-            if (synchronized(this) { terminalCancelled }) status.code = 3
+            frees.incrementAndGet()
+            synchronized(this) {
+                check(committed)
+                if (terminalCancelled) status.code = 3
+            }
             42
         },
-        { frees.incrementAndGet() }, { it }, NullErrorHandler,
+        freeFunc = { frees.incrementAndGet() },
+        liftFunc = { it },
+        errorHandler = NullErrorHandler,
     )
 }
 

@@ -225,8 +225,13 @@
                     rustFutureFunc: { 7 },
                     pollFunc: { _, callback, data in probe.poll(callback, data) },
                     cancelFunc: { _ in probe.cancel() },
-                    completeFunc: { _, status in status.pointee.code = CALL_CANCELLED; return 0 },
-                    freeFunc: { _ in probe.free() },
+                    completeAndFreeFunc: { handle, status in
+                        precondition(handle == 7)
+                        probe.free()
+                        status.pointee.code = CALL_CANCELLED
+                        return 0
+                    },
+                    freeFunc: { _ in preconditionFailure("Ready already transferred the handle to completion") },
                     liftFunc: { $0 }, errorHandler: nil
                 )
             }
