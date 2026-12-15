@@ -182,6 +182,12 @@ protocol UniffiAsyncSequenceClose: Sendable {
     func close() async throws
 }
 
+// Only the native next call's cleanup status constructs this error. A business
+// error or failed item conversion must not change the close result.
+struct UniFfiStreamCleanupFailure: LocalizedError {
+    var errorDescription: String? { "stream cleanup failed" }
+}
+
 // Shared across the generated component files. A factory joins before cloning
 // the object handle and registers its subscription before leaving. ARC may drop
 // an unused stream at any time, but its cleanup still belongs to this group.
@@ -261,7 +267,7 @@ public struct UniFfiStream<Element: Sendable>: AsyncSequence, Sendable, UniffiAs
         cancel: @escaping @Sendable (UInt64) -> Void,
         close: @escaping @Sendable (UInt64) async throws -> Void
     ) {
-        state = UniFfiStreamState(handle: handle, next: next, cancel: cancel, close: close, execution: .hostTask)
+        state = UniFfiStreamState(handle: handle, next: next, close: close, execution: .hostTask(cancel))
     }
 
     // Only generated Rust subscriptions provide cancellation independently of
@@ -271,10 +277,9 @@ public struct UniFfiStream<Element: Sendable>: AsyncSequence, Sendable, UniffiAs
         rustSubscriptionHandle handle: UInt64,
         owner: UniFfiStreamOwner? = nil,
         next: @escaping @Sendable (UInt64) async throws -> __UniffiStreamNext<Element>,
-        cancel: @escaping @Sendable (UInt64) -> Void,
         close: @escaping @Sendable (UInt64) async throws -> Void
     ) {
-        state = UniFfiStreamState(handle: handle, next: next, cancel: cancel, close: close, execution: .rustSubscription, owner: owner)
+        state = UniFfiStreamState(handle: handle, next: next, close: close, execution: .rustSubscription, owner: owner)
         owner?.register(state)
     }
 
@@ -361,8 +366,8 @@ fileprivate final class UniFfiStreamIteratorLifetime<Element: Sendable>: Sendabl
     }
 }
 
-fileprivate enum UniFfiStreamNextExecution {
-    case hostTask
+fileprivate enum UniFfiStreamNextExecution: Sendable {
+    case hostTask(@Sendable (UInt64) -> Void)
     case rustSubscription
 }
 
@@ -403,7 +408,6 @@ fileprivate final class UniFfiRustNextCloseWaiter: @unchecked Sendable {
 fileprivate final class UniFfiStreamState<Element: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private let nextFunc: @Sendable (UInt64) async throws -> __UniffiStreamNext<Element>
-    private let cancelFunc: @Sendable (UInt64) -> Void
     private let closeFunc: @Sendable (UInt64) async throws -> Void
     private let execution: UniFfiStreamNextExecution
     private let owner: UniFfiStreamOwner?
@@ -420,14 +424,12 @@ fileprivate final class UniFfiStreamState<Element: Sendable>: @unchecked Sendabl
     init(
         handle: UInt64,
         next: @escaping @Sendable (UInt64) async throws -> __UniffiStreamNext<Element>,
-        cancel: @escaping @Sendable (UInt64) -> Void,
         close: @escaping @Sendable (UInt64) async throws -> Void,
         execution: UniFfiStreamNextExecution,
         owner: UniFfiStreamOwner? = nil
     ) {
         self.handle = handle
         nextFunc = next
-        cancelFunc = cancel
         closeFunc = close
         self.execution = execution
         self.owner = owner
@@ -448,7 +450,7 @@ fileprivate final class UniFfiStreamState<Element: Sendable>: @unchecked Sendabl
             try? await close()
             throw CancellationError()
         }
-        if execution == .rustSubscription { return try await nextRust() }
+        if case .rustSubscription = execution { return try await nextRust() }
         let task = try lock.withLock { () throws -> Task<__UniffiStreamNext<Element>, Error>? in
             if stopped { return nil }
             if nextTask != nil { throw UniffiInternalError.concurrentStreamNext }
@@ -522,8 +524,7 @@ fileprivate final class UniFfiStreamState<Element: Sendable>: @unchecked Sendabl
         let cancelled = lock.withLock {
             // Rust can remove the subscription while returning a cleanup failure
             // from next. Publish it even if a concurrent close already set stopped.
-            // Typed item errors arrive as .success(.error), not driver failures.
-            if case let .failure(error) = outcome!, owner != nil, !(error is CancellationError) {
+            if case let .failure(error as UniFfiStreamCleanupFailure) = outcome! {
                 rustCompletionLocked().cleanupFailure = error
             }
             if stopped { return true }
@@ -620,32 +621,29 @@ fileprivate final class UniFfiStreamState<Element: Sendable>: @unchecked Sendabl
         stopped = true
         let pending = nextTask
         let pendingRust = rustNextInFlight ? rustCompletionLocked() : rustNextCloseWaiter
-        // With no pending pull, native close already cancels. A separate
-        // cancel could remove the subscription and lose the cleanup error.
-        let needsCancel = execution == .hostTask || rustNextInFlight
+        let execution = execution
         let handle = handle
-        let cancel = cancelFunc
         let close = closeFunc
         let owner = owner
         owner?.detach(self)
         let task = Task {
-            if let owner {
+            switch execution {
+            case .rustSubscription:
                 // Native close requests cancellation and owns its acknowledgement.
                 // A fire-and-forget cancel could consume a cleanup error first.
-                defer { owner.finished() }
+                defer { owner?.finished() }
                 var closeFailure: Swift.Error?
                 do { try await close(handle) }
                 catch { closeFailure = error }
                 await pendingRust?.wait()
                 if let error = closeFailure ?? pendingRust?.cleanupFailure {
-                    owner.recordFailure(error)
+                    owner?.recordFailure(error)
                     throw error
                 }
-            } else {
+            case let .hostTask(cancel):
                 pending?.cancel()
-                if needsCancel { cancel(handle) }
+                cancel(handle)
                 _ = try? await pending?.value
-                await pendingRust?.wait()
                 try await close(handle)
             }
         }

@@ -117,7 +117,9 @@ pub mod deps {
     // Only the types and context lookup used by generated FFI adapters.
     #[cfg(feature = "async-runtime")]
     #[doc(hidden)]
-    pub use rust_runtime::{current_context, CallContext, Cancelled, LocalError, LocalObject};
+    pub use rust_runtime::{
+        current_context, CallContext, Cancelled, CleanupFailed, LocalError, LocalObject,
+    };
     pub use static_assertions;
 }
 

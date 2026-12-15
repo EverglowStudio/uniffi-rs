@@ -138,6 +138,78 @@ suspend fun streamScopeContract() = withTimeout(15_000) {
     assertSame(primary, error)
     assertIs<uniffi.InternalException>(primary.suppressed.single())
 
+    var tookOne = false
+    assertFailsWith<uniffi.InternalException> {
+        unifiedFailingCleanup().use { values ->
+            assertEquals(listOf(7u), values.take(1).toList())
+            tookOne = true
+        }
+    }
+    assertTrue(tookOne)
+
+    val direct = unifiedFailingCleanup() as RustStream<UInt>
+    assertEquals(StreamStep.Item(7u), direct.next())
+    val terminalError = assertFailsWith<uniffi.InternalException> { direct.next() }
+    assertSame(terminalError, assertFailsWith<uniffi.InternalException> { direct.close() })
+
+    for (catchInside in listOf(false, true)) {
+        val stream = unifiedFailingCleanup()
+        lateinit var terminal: uniffi.InternalException
+        val failure = assertFailsWith<uniffi.InternalException> {
+            stream.use { values ->
+                terminal = assertFailsWith<uniffi.InternalException> { values.collect() }
+                if (!catchInside) throw terminal
+            }
+        }
+        assertSame(terminal, failure)
+        assertTrue(failure.suppressed.isEmpty())
+        repeat(2) { assertSame(failure, assertFailsWith<uniffi.InternalException> { stream.close() }) }
+    }
+
+    val tracker = UnifiedTracker()
+    val release = UnifiedGate()
+    val owner = UnifiedLifecycle(UnifiedTracker(), open, false)
+    val pending = owner.observePending(tracker, open, release, true)
+    val collecting = async { runCatching { pending.collect() }.exceptionOrNull() }
+    try {
+        eventually { tracker.counts().dropped == 1u }
+        val closers = List(2) {
+            async(start = CoroutineStart.UNDISPATCHED) { runCatching { pending.close() }.exceptionOrNull() }
+        }
+        assertFalse(collecting.isCompleted || closers.any { it.isCompleted })
+        release.open()
+        val cleanup = assertIs<uniffi.InternalException>(closers.first().await())
+        assertSame(cleanup, closers.last().await())
+        assertSame(cleanup, assertFailsWith<uniffi.InternalException> { pending.close() })
+        assertSame(cleanup, collecting.await())
+        assertTrue(cleanup.suppressed.isEmpty())
+        assertEquals(1u, tracker.counts().cleaned)
+    } finally {
+        release.open()
+        owner.close()
+    }
+    for (stop in listOf(CancellationException("collector"), object : CancellationException("custom") {}, null)) {
+        val stream = unifiedFailingCleanup()
+        lateinit var expected: CancellationException
+        val observed = runCatching {
+            stream.use { values ->
+                values.collect {
+                    try {
+                        if (stop != null) throw stop
+                        withTimeout(0L) { awaitCancellation() }
+                    } catch (error: CancellationException) {
+                        expected = error
+                        throw error
+                    }
+                }
+            }
+        }.exceptionOrNull()
+        assertTrue(currentCoroutineContext().isActive)
+        assertSame(expected, observed)
+        assertSame(assertFailsWith<uniffi.InternalException> { stream.close() }, expected.suppressed.single())
+    }
+    println("PASS collector cancellation, nested timeout and terminal cleanup replay")
+
     val entered = CompletableDeferred<Unit>()
     val page = launch {
         val cancelled = assertFailsWith<CancellationException> {

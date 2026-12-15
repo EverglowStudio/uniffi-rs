@@ -1795,17 +1795,11 @@ mod test {
         assert!(kotlin.contains("{ buffer -> FfiConverterTypeStreamEvent.read(buffer) }"));
         assert!(kotlin.contains("{ buffer -> FfiConverterTypeStreamError.read(buffer) }"));
         assert!(kotlin.contains("UniffiNullRustCallStatusErrorHandler"));
-        assert!(kotlin.contains("is __UniffiStreamNext.Item -> collector.emit(step.value)"));
-        let compact_kotlin = kotlin.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(compact_kotlin.contains("__UniffiStreamNext.Done -> { if (rustTerminalAcknowledgesClose) lifetime.acknowledgeRustTerminal() break }"));
-        assert!(compact_kotlin.contains("is __UniffiStreamNext.Error -> { if (rustTerminalAcknowledgesClose) lifetime.acknowledgeRustTerminal() throw step.error }"));
         assert!(!kotlin.contains("if (__streamNext == null)"));
         assert!(!kotlin.contains("emit(__streamNext)"));
         assert!(kotlin.contains("fun `optionalEvents`() : UniFfiStream<kotlin.UInt?>"));
         assert!(kotlin.contains("FfiConverterOptionalUInt.read(buffer)"));
         assert!(kotlin.contains("} finally {"));
-        assert!(kotlin.contains("var failure: Throwable? = null"));
-        assert!(kotlin.contains("originalError.addSuppressed(cleanupError)"));
         assert!(kotlin.contains("cancelFunc(rustFuture)"));
         assert!(kotlin.contains("originalError.addSuppressed(cleanupError)"));
         assert!(kotlin.contains("class Detailed("));
@@ -2023,10 +2017,6 @@ mod test {
         assert!(kotlin.contains("__uniffiLiftStreamNext("));
         assert!(kotlin.contains("{ buffer -> FfiConverterTypeCounterEvent.read(buffer) }"));
         assert!(kotlin.contains("{ buffer -> FfiConverterTypeStreamError.read(buffer) }"));
-        assert!(kotlin.contains("is __UniffiStreamNext.Item -> collector.emit(step.value)"));
-        let compact_kotlin = kotlin.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(compact_kotlin.contains("__UniffiStreamNext.Done -> { if (rustTerminalAcknowledgesClose) lifetime.acknowledgeRustTerminal() break }"));
-        assert!(compact_kotlin.contains("is __UniffiStreamNext.Error -> { if (rustTerminalAcknowledgesClose) lifetime.acknowledgeRustTerminal() throw step.error }"));
         assert!(!kotlin.contains("emit(__streamNext)"));
     }
 }

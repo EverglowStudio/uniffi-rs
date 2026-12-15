@@ -29,6 +29,9 @@ fun {{ stream.self_type.lift_fn_kt() }}(handle: Long): kotlinx.coroutines.flow.F
 class StreamComplete{{ id }} {
     var result: Result<StreamStep<{{ item.type_kt }}>>? = null
     fun done() { result = Result.success(StreamStep.Done) }
+    fun cleanupFailed() {
+        result = Result.failure(UniffiStreamCleanupFailure(InternalException("stream cleanup failed")))
+    }
     fun item({% for ffi in item.ffi_types %}v{{ loop.index0 }}: {{ ffi.type_kt() }},{% endfor %}) {
         result = Result.success(StreamStep.Item({{ item.lift_fn_kt() }}({% for _ in item.ffi_types %}v{{ loop.index0 }},{% endfor %})))
     }

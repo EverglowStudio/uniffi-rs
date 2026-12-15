@@ -1666,7 +1666,7 @@ mod tests {
             swift.contains("uniffi_stream_core_fn_func_count_events_stream_next(__streamHandle)")
         );
         assert!(
-            swift.contains("uniffi_stream_core_fn_func_count_events_stream_cancel(__streamHandle)")
+            swift.contains("uniffi_stream_core_fn_func_count_events_stream_close(__streamHandle)")
         );
         assert!(swift.contains("try await uniffiRustCallAsync("));
         assert!(swift.contains("cancelFunc: ffi_stream_core_rust_future_cancel_rust_buffer"));
@@ -1795,7 +1795,7 @@ mod tests {
             swift.contains("uniffi_stream_core_fn_func_running_sum_stream_next(__streamHandle)")
         );
         assert!(
-            swift.contains("uniffi_stream_core_fn_func_running_sum_stream_cancel(__streamHandle)")
+            swift.contains("uniffi_stream_core_fn_func_running_sum_stream_close(__streamHandle)")
         );
         assert!(swift.contains("cancelFunc: ffi_stream_core_rust_future_cancel_rust_buffer"));
         assert!(!swift.contains("continuation.finish(throwing: error)"));

@@ -316,6 +316,7 @@ func testOutputError() async throws {
         preconditionFailure("expected first business item error")
     } catch UnifiedError.Item {}
     equal(try await iterator.next(), nil)
+    try await stream.close()
     counts(tracker, 1, 2, 1, 1)
     print("PASS first item error terminates after cleanup")
 }
@@ -404,6 +405,26 @@ func testStreamScopes() async throws {
         catch { precondition(!failBody && error.localizedDescription.contains("stream cleanup failed")) }
         do { try await stream.close(); preconditionFailure("lost shared cleanup failure") }
         catch { precondition(error.localizedDescription.contains("stream cleanup failed")) }
+    }
+    for catchInside in [false, true] {
+        let stream = unifiedFailingCleanup()
+        var terminal: String?
+        do {
+            try await stream.use { values in
+                do {
+                    for try await _ in values {}
+                    preconditionFailure("expected terminal cleanup failure")
+                } catch {
+                    terminal = error.localizedDescription
+                    if !catchInside { throw error }
+                }
+            }
+            preconditionFailure("use lost the terminal cleanup failure")
+        } catch { equal(error.localizedDescription, terminal) }
+        for _ in 0..<2 {
+            do { try await stream.close(); preconditionFailure("close lost the terminal cleanup failure") }
+            catch { equal(error.localizedDescription, terminal) }
+        }
     }
     print("PASS scoped first, idle exit, cancellation and native cleanup failure")
 }

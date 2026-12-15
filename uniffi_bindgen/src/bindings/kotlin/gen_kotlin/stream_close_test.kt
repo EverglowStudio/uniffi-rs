@@ -192,6 +192,27 @@ private suspend fun terminalAcknowledgementCases() = coroutineScope {
         println("PASS close owner failure cannot be replaced by terminal ACK: business=$business, settled=$settled")
     }
     withTimeout(10_000) {
+        val release = CompletableDeferred<Unit>()
+        val failure = CloseGateFailure()
+        val stream = UniFfiStream.rustSubscription<Int>({
+            release.await()
+            throw UniffiStreamCleanupFailure(failure)
+        }, {
+            // Rust already removed the handle, but next has not returned yet.
+        })
+        val collector = async(start = CoroutineStart.UNDISPATCHED) { runCatching { stream.collect() } }
+        val closers = List(2) {
+            async(start = CoroutineStart.UNDISPATCHED) { runCatching { stream.close() } }
+        }
+        assertTrue(closers.none { it.isCompleted })
+        release.complete(Unit)
+        assertSame(failure, collector.await().exceptionOrNull())
+        for (closer in closers) assertSame(failure, closer.await().exceptionOrNull())
+        assertSame(failure, runCatching { stream.close() }.exceptionOrNull())
+        assertTrue(failure.suppressed.isEmpty())
+        println("PASS successful native close joins a terminal cleanup failure in next")
+    }
+    withTimeout(10_000) {
         val freeEntered = CompletableDeferred<Unit>()
         val freeRelease = java.util.concurrent.CountDownLatch(1)
         val frameReturned = AtomicBoolean(false); val calls = AtomicInteger()
@@ -223,7 +244,7 @@ private suspend fun terminalAcknowledgementCases() = coroutineScope {
         assertEquals(if (pulled) 1 else 0, pulls.get()); assertEquals(1, closes.get())
         println("PASS native nonterminal/uncollected close preserved: pulled=$pulled")
     }
-    println("13 opt3 native terminal ACK scenarios passed")
+    println("14 opt3 native terminal ACK scenarios passed")
 }
 
 // Inspect private frame state only in this gate; no production observability hook.

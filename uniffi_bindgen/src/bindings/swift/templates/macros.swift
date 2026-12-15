@@ -110,10 +110,12 @@
                         {%- endif %}
                     }
                 ) },
-                errorHandler: nil
+                errorHandler: { buffer in
+                    buffer.deallocate()
+                    return UniFfiStreamCleanupFailure()
+                }
             )
         },
-        cancel: { __streamHandle in {{ callable.ffi_stream_cancel_func() }}(__streamHandle) },
         close: { __streamHandle in
             try await uniffiRustCallAsync(
                 rustFutureFunc: { {{ callable.ffi_stream_close_func() }}(__streamHandle) },

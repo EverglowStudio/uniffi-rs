@@ -181,6 +181,29 @@ fn first_error_and_eof_are_terminal_and_wait_for_drop_cleanup() {
 }
 
 #[test]
+fn terminal_cleanup_failure_consumes_the_subscription_and_has_its_own_next_status() {
+    for outcome in [None, Some(Err("business".into()))] {
+        block_on(async {
+            let reg = registry();
+            let (stream, counts, release) = probe(Some(outcome));
+            let handle = rust_stream_new(reg, Box::pin(stream));
+            drop(release); // The registered cleanup fails when its sender disappears.
+            let failure = rust_stream_next_async(reg, handle).await.unwrap_err();
+            assert!(failure.error.is::<rt::CleanupFailed>());
+            assert!(reg.lock().unwrap().is_empty());
+            assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+            type Step = UniFfiStreamStep<Option<u32>, String>;
+            let Err(RustCallError::Error(buffer)) =
+                <Step as LowerReturn<UniFfiTag>>::handle_failed_lift(failure)
+            else {
+                panic!("expected the terminal cleanup failure status");
+            };
+            assert!(buffer.destroy_into_vec().is_empty());
+        });
+    }
+}
+
+#[test]
 fn cancelling_or_dropping_started_close_transfers_confirmation_to_parent() {
     for cancel in [false, true] {
         block_on(async {

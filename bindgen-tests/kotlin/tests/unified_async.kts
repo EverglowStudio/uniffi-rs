@@ -275,6 +275,7 @@ runBlocking {
             cleanup.open()
             assertIs<UnifiedException.Item>(result.await().exceptionOrNull())
             assertEquals(1u, tracker.counts().cleaned)
+            stream.close()
             assertFailsWith<InternalException> { stream.toList() }
         } finally { cleanup.open() }
     }
@@ -333,6 +334,82 @@ runBlocking {
         val error = runCatching { unifiedFailingCleanup().use { it.collect { throw primary } } }.exceptionOrNull()
         assertSame(primary, error)
         assertIs<InternalException>(primary.suppressed.single())
+
+        var tookOne = false
+        assertFailsWith<InternalException> {
+            unifiedFailingCleanup().use { values ->
+                assertEquals(listOf(7u), values.take(1).toList())
+                tookOne = true
+            }
+        }
+        assertTrue(tookOne)
+
+        for (catchInside in listOf(false, true)) {
+            val stream = unifiedFailingCleanup()
+            lateinit var terminal: InternalException
+            val failure = assertFailsWith<InternalException> {
+                stream.use { values ->
+                    terminal = assertFailsWith<InternalException> { values.collect() }
+                    if (!catchInside) throw terminal
+                }
+            }
+            assertSame(terminal, failure)
+            assertTrue(failure.suppressed.isEmpty())
+            repeat(2) { assertSame(failure, assertFailsWith<InternalException> { stream.close() }) }
+        }
+
+        val tracker = UnifiedTracker()
+        val release = UnifiedGate()
+        val owner = UnifiedLifecycle(UnifiedTracker(), open, false)
+        val pending = owner.observePending(tracker, open, release, true)
+        val collecting = async { runCatching { pending.collect() }.exceptionOrNull() }
+        try {
+            eventually { tracker.counts().dropped == 1u }
+            val closers = List(2) {
+                async(start = CoroutineStart.UNDISPATCHED) { runCatching { pending.close() }.exceptionOrNull() }
+            }
+            assertFalse(collecting.isCompleted || closers.any { it.isCompleted })
+            release.open()
+            val cleanup = assertIs<InternalException>(closers.first().await())
+            assertSame(cleanup, closers.last().await())
+            assertSame(cleanup, assertFailsWith<InternalException> { pending.close() })
+            assertSame(cleanup, collecting.await())
+            assertTrue(cleanup.suppressed.isEmpty())
+            assertEquals(1u, tracker.counts().cleaned)
+        } finally {
+            release.open()
+            owner.close()
+        }
+        for (stop in listOf(CancellationException("collector"), object : CancellationException("custom") {}, null)) {
+            val stream = unifiedFailingCleanup()
+            lateinit var expected: CancellationException
+            val observed = runCatching {
+                stream.use { values ->
+                    values.collect {
+                        try {
+                            if (stop != null) throw stop
+                            withTimeout(0L) { awaitCancellation() }
+                        } catch (error: CancellationException) {
+                            expected = error
+                            throw error
+                        }
+                    }
+                }
+            }.exceptionOrNull()
+            assertTrue(currentCoroutineContext().isActive)
+            assertSame(expected, observed)
+            assertSame(assertFailsWith<InternalException> { stream.close() }, expected.suppressed.single())
+        }
+        println("PASS collector cancellation, nested timeout and terminal cleanup replay")
+        val entered = CompletableDeferred<Unit>()
+        val page = launch {
+            val cancelled = assertFailsWith<CancellationException> {
+                unifiedFailingCleanup().use { it.collect { entered.complete(Unit); awaitCancellation() } }
+            }
+            assertIs<InternalException>(cancelled.suppressed.single())
+        }
+        entered.await()
+        page.cancelAndJoin()
     }
     nativeCase("close an uncollected subscription without a pull") {
         val tracker = UnifiedTracker()

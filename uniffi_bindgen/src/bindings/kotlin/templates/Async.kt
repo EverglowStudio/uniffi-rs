@@ -50,18 +50,44 @@ private fun <T> __uniffiLiftStreamNext(
 
 {%- if ci.has_stream_fns() %}
 
+private class UniffiStreamCleanupFailure(val failure: Throwable) : Exception()
+
 private class UniffiStreamLifetime(private val closeSubscription: suspend () -> Unit): Runnable {
     val closing = AtomicBoolean(false)
     private val closed = CompletableDeferred<Result<Unit>>()
+    private val pulling = kotlinx.coroutines.sync.Mutex()
+    private var terminalFailure: Throwable? = null
 
-    fun acknowledgeRustTerminal() {
-        // Only a fully returned native Done/Error may supply this acknowledgement.
-        // A close that already owns completion must keep its own result, even failure.
-        if (closing.compareAndSet(false, true)) closed.complete(Result.success(Unit))
+    suspend fun <T> pull(next: suspend () -> __UniffiStreamNext<T>): __UniffiStreamNext<T> {
+        check(pulling.tryLock())
+        try {
+            if (closing.get()) throw CancellationException("UniFFI output stream is closed")
+            return next()
+        } catch (cleanup: UniffiStreamCleanupFailure) {
+            terminalFailure = cleanup.failure
+            acknowledgeRustTerminal(Result.failure(cleanup.failure))
+        } finally {
+            pulling.unlock()
+        }
+        // If a concurrent close also failed, report its single shared exception.
+        throw checkNotNull(withContext(NonCancellable) { closed.await() }.exceptionOrNull())
+    }
+
+    fun acknowledgeRustTerminal(result: Result<Unit> = Result.success(Unit)) {
+        // A close that already owns completion keeps its own result.
+        if (closing.compareAndSet(false, true)) closed.complete(result)
     }
 
     private suspend fun finishClose() {
-        closed.complete(runCatching { closeSubscription() })
+        closed.complete(runCatching<Unit> {
+            // Request cancellation before joining the pull. A successful close
+            // may have found an already removed handle while next was returning
+            // the subscription's cleanup failure.
+            closeSubscription()
+            pulling.lock()
+            try { terminalFailure?.let { throw it } }
+            finally { pulling.unlock() }
+        })
     }
 
     suspend fun close() {
@@ -101,6 +127,7 @@ public class UniFfiStream<T> private constructor(
     private val consumed = AtomicBoolean(false)
     private val lifetime = UniffiStreamLifetime(closeSubscription)
     private val cleanable = UniffiLib.CLEANER.register(this, lifetime)
+    @Volatile private var scoped = false
 
     public suspend fun close() {
         try {
@@ -112,6 +139,11 @@ public class UniFfiStream<T> private constructor(
 
     /** Await the close result even when collection never starts or first() returns early. */
     public suspend fun <R> use(block: suspend (UniFfiStream<T>) -> R): R {
+        scoped = true
+        return withClose(block)
+    }
+
+    private suspend fun <R> withClose(block: suspend (UniFfiStream<T>) -> R): R {
         val result = try {
             block(this)
         } catch (error: Throwable) {
@@ -133,18 +165,18 @@ public class UniFfiStream<T> private constructor(
             throw InternalException("UniFFI output streams may only be consumed once")
         }
         if (lifetime.closing.get()) throw InternalException("UniFFI output stream is closed")
-        use {
+        val inScope = scoped
+        withClose {
             while (true) {
                 currentCoroutineContext().ensureActive()
-                if (lifetime.closing.get()) throw CancellationException("UniFFI output stream is closed")
-                when (val step = next()) {
+                when (val step = lifetime.pull(next)) {
                     is __UniffiStreamNext.Item -> try {
                         collector.emit(step.value)
                     } catch (stop: CancellationException) {
-                        // first/take stop emission with a cancellation signal
-                        // while the collecting Job is still active. They swallow
-                        // that signal, including any suppressed close error.
-                        if (currentCoroutineContext()[Job]?.isCancelled != true) close()
+                        // Only the outer use can observe whether an operator
+                        // swallowed this signal. Bare first/take have no such
+                        // scope in which to report failed cleanup.
+                        if (!inScope && currentCoroutineContext()[Job]?.isCancelled != true) close()
                         throw stop
                     }
                     __UniffiStreamNext.Done -> {

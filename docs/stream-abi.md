@@ -49,6 +49,12 @@ one encoded item, and `Error` carries the typed declared error. Unknown tags,
 extra `Done` payloads, and malformed steps are rejected. A concurrent
 low-level pull is a misuse error; it is not a second consumer.
 
+When a terminal pull joins failed subscription cleanup, the C ABI returns
+`CALL_ERROR` with an empty error buffer. Business errors still arrive as a
+successful call carrying `Step.Error`. JNI reports the cleanup failure through
+the typed completion callback. The subscription keeps this failure for later
+`close()` calls even after Rust removes the handle from its registry.
+
 Completion is never represented by a nullable item. In particular,
 `UniFfiStream<Option<T>, E>` distinguishes `Item(None)` from `Done`. There is
 no nullable-EOF decoder or alternate step alias.

@@ -91,6 +91,15 @@ object UniffiNullRustCallStatusErrorHandler: UniffiRustCallStatusErrorHandler<In
     }
 }
 
+{%- if ci.has_stream_fns() %}
+private object UniffiStreamNextErrorHandler: UniffiRustCallStatusErrorHandler<UniffiStreamCleanupFailure> {
+    override fun lift(error_buf: RustBuffer.ByValue): UniffiStreamCleanupFailure {
+        RustBuffer.free(error_buf)
+        return UniffiStreamCleanupFailure(InternalException("stream cleanup failed"))
+    }
+}
+{%- endif %}
+
 // Call a rust function that returns a plain value
 private inline fun <U> uniffiRustCall(callback: (UniffiRustCallStatus) -> U): U {
     return uniffiRustCallWithError(UniffiNullRustCallStatusErrorHandler, callback)

@@ -82,6 +82,11 @@ unsafe extern "system" fn Java_uniffi_Scaffolding_streamNextComplete{{ id }}(
         let step = match uniffi_jni::future_complete::<{{ step_rs }}>(uniffi::Handle::from_raw_unchecked(handle as u64)) {
             Ok(step) => step,
             Err(error) if uniffi_jni::is_cancelled(&error) => return Ok(1),
+            Err(error) if error.is::<uniffi::deps::CleanupFailed>() => {
+                static FAILED: uniffi_jni::CachedMethod = uniffi_jni::CachedMethod::new(c"uniffi/StreamComplete{{ id }}", c"cleanupFailed", c"()V");
+                FAILED.call_void(env, completion, []).to_anyhow_result(env, "stream cleanup failure")?;
+                return Ok(2);
+            }
             Err(error) => return Err(error),
         };
         match step {

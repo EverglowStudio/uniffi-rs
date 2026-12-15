@@ -281,10 +281,16 @@ if the body skips collection. If the body and cleanup both fail, the body
 exception carries the cleanup error in `suppressed`. Outside a scope, close
 uncollected streams explicitly with `values.close()`.
 
-Flow operators such as `first()` and `take(1)` stop emission by throwing a
-`CancellationException` while the collecting Job is still active. If cleanup
-fails at this point, it is the error reported to the caller. When the Job itself
-is cancelled, cancellation stays primary and cleanup failure is suppressed.
+Use `values.use { it.collect { … } }` when a collector can throw its own
+`CancellationException` or use a nested `withTimeout`. The scope preserves the
+original exception and suppresses any cleanup failure once. If `first()` or
+`take(1)` returns normally, the scope reports a failed close on exit.
+
+Without `use`, the upstream flow cannot tell a collector's cancellation
+exception from an operator stopping collection while the Job remains active.
+In this case a failed close takes priority so that even a bare `first()` or
+`take(1)` reports the failure. Cancellation of the collecting Job itself
+stays primary with or without `use`.
 
 For JNI, import `uniffi.use` and `uniffi.close` as needed. These extensions
 require the original generated flow. Apply `map` and other operators inside

@@ -4,7 +4,7 @@
         do {
             let future = FutureProbe()
             let cancelled = Signal(), freeEntered = Signal(), freed = Signal()
-            let frameReturned = Signal(), closeEntered = Signal(), closeRelease = Signal(), closed = Signal()
+            let frameReturned = Signal(), nativeClosed = Signal(), closed = Signal()
             let freeRelease = DispatchSemaphore(value: 0)
             let stream = UniFfiStream<Int>(rustSubscriptionHandle: 7, next: { _ in
                 defer { frameReturned.fire() }
@@ -20,11 +20,10 @@
                         freed.fire()
                     }, liftFunc: { $0 }, errorHandler: nil)
                 return .item(value)
-            }, cancel: { _ in cancelled.fire(); future.signal(0) }, close: { _ in
-                precondition(freed.isSet && frameReturned.isSet, "close preceded raw-next frame exit")
-                closeEntered.fire()
-                await closeRelease.wait()
-                closed.fire()
+            }, close: { _ in
+                cancelled.fire()
+                future.signal(0)
+                nativeClosed.fire()
             })
             let initialIterator = stream.makeAsyncIterator()
             let worker = Task { var iterator = initialIterator; return try await iterator.next() }
@@ -35,16 +34,15 @@
             stream.cancel()
             await cancelled.wait()
             await freeEntered.wait()
-            let close1 = Task { try await stream.close() }
+            let close1 = Task { try await stream.close(); closed.fire() }
             let close2 = Task { try await stream.close() }
             close2.cancel()
-            precondition(!closeEntered.isSet && !closed.isSet && future.freeCount == 0)
+            await nativeClosed.wait()
+            precondition(!closed.isSet && future.freeCount == 0)
             freeRelease.signal()
-            await closeEntered.wait()
-            precondition(!closed.isSet)
-            closeRelease.fire()
             try await close1.value
             try await close2.value
+            precondition(freed.isSet && frameReturned.isSet && closed.isSet)
             do { _ = try await worker.value; preconditionFailure("cancel delivered an item") }
             catch is CancellationError {}
             precondition(!worker.isCancelled, "subscription cancellation cancelled the caller Task")
@@ -59,17 +57,15 @@
                 await start.wait()
                 precondition(cancelled.isSet)
                 return .done
-            }, cancel: { _ in cancelled.fire() }, close: { _ in
-                precondition(returned.isSet)
-                closed.fire()
-            })
+            }, close: { _ in cancelled.fire() })
             let worker = Task { var iterator = stream.makeAsyncIterator(); return try await iterator.next() }
             await entered.wait()
-            let closer = Task { try await stream.close() }
+            let closer = Task { try await stream.close(); closed.fire() }
             await cancelled.wait()
             precondition(!closed.isSet)
             start.fire()
             try await closer.value
+            precondition(returned.isSet && closed.isSet)
             do { _ = try await worker.value; preconditionFailure("cancel before driver entry became EOF") }
             catch is CancellationError {}
             print("PASS reserved native next waits for its actual return after early subscription close")
@@ -92,21 +88,18 @@
             print("PASS generic terminal next confirms before its own close: error=\(fails)")
         }
         do {
-            let entered = Signal(), cancelled = Signal(), released = Signal(), closed = Signal()
+            let entered = Signal(), cancelled = Signal(), released = Signal()
             let stream = UniFfiStream<HostValue>(rustSubscriptionHandle: 11, next: { _ in
                 entered.fire()
                 await cancelled.wait()
                 return .item(HostValue(released))
-            }, cancel: { _ in cancelled.fire() }, close: { _ in
-                precondition(released.isSet, "close preceded unclaimed result release")
-                closed.fire()
-            })
+            }, close: { _ in cancelled.fire() })
             let worker = Task { var iterator = stream.makeAsyncIterator(); return try await iterator.next() }
             await entered.wait()
             try await stream.close()
             do { _ = try await worker.value; preconditionFailure("cancel delivered an owned value") }
             catch is CancellationError {}
-            precondition(closed.isSet)
+            precondition(released.isSet, "close preceded unclaimed result release")
             print("PASS native cancellation releases an unclaimed result before close ACK")
         }
         do {
@@ -168,7 +161,7 @@ fileprivate func mergedItemCases() async throws {
                 rustFutureFunc: { 50 }, pollFunc: { _, callback, data in callback(data, 0) },
                 cancelFunc: { _ in }, completeFunc: { _, _ in 0 },
                 freeFunc: { _ in future.free() }, liftFunc: { _ in steps.next() }, errorHandler: nil)
-        }, cancel: { _ in }, close: { _ in
+        }, close: { _ in
             precondition(future.freeCount == 2 && returned.isSet && !closed.isSet)
             closed.fire()
         })
@@ -184,7 +177,7 @@ fileprivate func mergedItemCases() async throws {
     do {
         let delivered = Signal(), release = Signal(), closed = Signal()
         let stream = UniFfiStream<Int>(rustSubscriptionHandle: 51,
-            next: { _ in .item(7) }, cancel: { _ in }, close: { _ in closed.fire() })
+            next: { _ in .item(7) }, close: { _ in closed.fire() })
         let worker = Task {
             var iterator = stream.makeAsyncIterator()
             let value = try await iterator.next()
@@ -202,7 +195,7 @@ fileprivate func mergedItemCases() async throws {
     }
     for closeFails in [false, true] {
         let entered = Signal(), nextRelease = Signal(), cancelled = Signal()
-        let freed = Signal(), returned = Signal(), closeEntered = Signal(), closeRelease = Signal()
+        let freed = Signal(), returned = Signal(), ownerReturned = Signal()
         let probe = Opt7ReleaseProbe()
         let stream = UniFfiStream<Opt7OwnedValue>(rustSubscriptionHandle: 52, next: { _ in
             defer { returned.fire() }
@@ -211,29 +204,27 @@ fileprivate func mergedItemCases() async throws {
                 rustFutureFunc: { 52 }, pollFunc: { _, callback, data in callback(data, 0) },
                 cancelFunc: { _ in }, completeFunc: { _, _ in 0 }, freeFunc: { _ in freed.fire() },
                 liftFunc: { _ in .item(Opt7OwnedValue { probe.dispose() }) }, errorHandler: nil)
-        }, cancel: { _ in cancelled.fire() }, close: { _ in
-            precondition(freed.isSet && returned.isSet && probe.finished.isSet)
-            precondition(!closeEntered.isSet)
-            closeEntered.fire(); await closeRelease.wait()
+        }, close: { _ in
+            precondition(!cancelled.isSet)
+            cancelled.fire()
             if closeFails { throw TerminalGateError.close }
         })
         probe.install(stream.state)
         let worker = Task { var iterator = stream.makeAsyncIterator(); return try await iterator.next() }
         await entered.wait()
-        let owner = Task { try await stream.close() }
+        let owner = Task { defer { ownerReturned.fire() }; try await stream.close() }
         await cancelled.wait()
         let waiter = Task { try await stream.close() }
         waiter.cancel()
         nextRelease.fire()
         await probe.reentered.wait()
-        precondition(freed.isSet && returned.isSet && !probe.finished.isSet && !closeEntered.isSet)
+        precondition(freed.isSet && returned.isSet && !probe.finished.isSet && !ownerReturned.isSet)
         probe.release.signal()
-        await closeEntered.wait()
-        closeRelease.fire()
         for task in [owner, waiter] {
             do { try await task.value; precondition(!closeFails) }
             catch TerminalGateError.close { precondition(closeFails) }
         }
+        precondition(probe.finished.isSet && ownerReturned.isSet)
         do { _ = try await worker.value; preconditionFailure("unclaimed item delivered") }
         catch TerminalGateError.close { precondition(closeFails) }
         catch is CancellationError { precondition(!closeFails) }
@@ -246,15 +237,15 @@ fileprivate func mergedItemCases() async throws {
         let stream = UniFfiStream<Opt7OwnedValue>(rustSubscriptionHandle: 53, next: { _ in
             entered.fire(); await nextRelease.wait()
             return .item(Opt7OwnedValue { disposed.fire() })
-        }, cancel: { _ in cancelled.fire() }, close: { _ in
-            precondition(disposed.isSet); closed.fire()
-        })
+        }, close: { _ in cancelled.fire() })
         let worker = Task { var iterator = stream.makeAsyncIterator(); return try await iterator.next() }
         await entered.wait()
         worker.cancel()
         await cancelled.wait()
+        let closer = Task { try await stream.close(); closed.fire() }
         precondition(!closed.isSet)
         nextRelease.fire()
+        try await closer.value
         do { _ = try await worker.value; preconditionFailure("cancelled Task received an item") }
         catch is CancellationError {}
         precondition(disposed.isSet && closed.isSet)
@@ -264,7 +255,7 @@ fileprivate func mergedItemCases() async throws {
         let entered = Signal(), handlerEntered = Signal(), cancellerReturned = Signal(), closed = Signal()
         let release = DispatchSemaphore(value: 0)
         let stream = UniFfiStream<Int>(rustSubscriptionHandle: 54,
-            next: { _ in .done }, cancel: { _ in }, close: { _ in closed.fire() })
+            next: { _ in .done }, close: { _ in closed.fire() })
         // Use the actual production state lock and real Task cancellation. The
         // cancelling thread's handler waits for this lock while its owner reads
         // Task.isCancelled. A getter that waited for the handler would deadlock.
@@ -300,7 +291,6 @@ fileprivate enum TerminalGateError: Error { case business, close, lift }
 fileprivate func streamScopeCases() async throws {
     let entered = Signal(), release = Signal(), closed = Signal()
     let stream = UniFfiStream<Int>(rustSubscriptionHandle: 60, next: { _ in .item(7) },
-        cancel: { _ in preconditionFailure("idle cancel could consume cleanup failure") },
         close: { _ in
             entered.fire()
             await release.wait()
@@ -328,7 +318,8 @@ fileprivate func streamScopeCases() async throws {
         pulling.fire()
         await cancelled.wait()
         throw CancellationError()
-    }, cancel: { _ in cancelled.fire() }, close: { _ in
+    }, close: { _ in
+        cancelled.fire()
         drained.fire()
         throw TerminalGateError.close
     })
@@ -350,7 +341,7 @@ fileprivate func streamScopeCases() async throws {
         let values: UniFfiStream<Int>
         if source == "native" {
             values = UniFfiStream(rustSubscriptionHandle: 62,
-                next: { _ in throw TerminalGateError.business }, cancel: { _ in }, close: close)
+                next: { _ in throw TerminalGateError.business }, close: close)
         } else {
             values = UniFfiStream(handle: 61, next: { _ in
                 if source == "typed" { return .error(TerminalGateError.business) }
@@ -374,14 +365,13 @@ fileprivate func streamScopeCases() async throws {
 }
 
 fileprivate func terminalAcknowledgementCases() async throws {
-    do {
-        let owner = UniFfiStreamOwner()
+    for owner in [nil, UniFfiStreamOwner()] {
         let entered = Signal(), closeEntered = Signal(), release = Signal()
         let stream = UniFfiStream<Int>(rustSubscriptionHandle: 24, owner: owner, next: { _ in
             entered.fire()
             await release.wait()
-            throw TerminalGateError.close
-        }, cancel: { _ in }, close: { _ in
+            throw UniFfiStreamCleanupFailure()
+        }, close: { _ in
             // Rust has already removed the subscription. Only next can report the failure.
             closeEntered.fire()
         })
@@ -391,11 +381,13 @@ fileprivate func terminalAcknowledgementCases() async throws {
         await closeEntered.wait()
         release.fire()
         do { try await closing.value; preconditionFailure("close missed the in-flight cleanup failure") }
-        catch TerminalGateError.close {}
+        catch is UniFfiStreamCleanupFailure {}
         do { _ = try await next.value; preconditionFailure("next lost its cleanup failure") }
-        catch TerminalGateError.close {}
-        do { try await owner.close {}; preconditionFailure("owner missed the shared failure") }
-        catch TerminalGateError.close {}
+        catch is UniFfiStreamCleanupFailure {}
+        if let owner {
+            do { try await owner.close {}; preconditionFailure("owner missed the shared failure") }
+            catch is UniFfiStreamCleanupFailure {}
+        }
         print("PASS close joins an in-flight native next before publishing its cleanup result")
     }
     for business in [false, true] {
@@ -410,7 +402,7 @@ fileprivate func terminalAcknowledgementCases() async throws {
                 liftFunc: { _ -> __UniffiStreamNext<Int> in
                     business ? .error(TerminalGateError.business) : .done
                 }, errorHandler: nil)
-        }, cancel: { _ in }, close: { _ in closed.fire() })
+        }, close: { _ in closed.fire() })
         let worker = Task { var iterator = stream.makeAsyncIterator(); return try await iterator.next() }
         await freeEntered.wait()
         precondition(!freed.isSet && !returned.isSet && !closed.isSet)
@@ -423,25 +415,24 @@ fileprivate func terminalAcknowledgementCases() async throws {
         print("PASS native typed terminal reuses ACK after free/frame: business=\(business)")
     }
     for business in [false, true] {
-        let entered = Signal(), cancel = Signal(), nextRelease = Signal(), returned = Signal()
+        let entered = Signal(), nextRelease = Signal(), returned = Signal()
         let closeEntered = Signal(), closeRelease = Signal(), ownerReturned = Signal(), waiterReturned = Signal()
         let stream = UniFfiStream<Int>(rustSubscriptionHandle: 21, next: { _ in
             defer { returned.fire() }
             entered.fire(); await nextRelease.wait()
             return business ? .error(TerminalGateError.business) : .done
-        }, cancel: { _ in cancel.fire() }, close: { _ in
-            precondition(returned.isSet)
+        }, close: { _ in
             precondition(!closeEntered.isSet, "duplicate close owner")
             closeEntered.fire(); await closeRelease.wait(); throw TerminalGateError.close
         })
         let worker = Task { var iterator = stream.makeAsyncIterator(); return try await iterator.next() }
         await entered.wait()
         let owner = Task { defer { ownerReturned.fire() }; try await stream.close() }
-        await cancel.wait()
+        await closeEntered.wait()
         let waiter = Task { defer { waiterReturned.fire() }; try await stream.close() }
         waiter.cancel()
-        precondition(!returned.isSet && !closeEntered.isSet)
-        nextRelease.fire(); await closeEntered.wait()
+        precondition(!returned.isSet)
+        nextRelease.fire(); await returned.wait()
         precondition(!ownerReturned.isSet && !waiterReturned.isSet)
         closeRelease.fire()
         do { try await owner.value; preconditionFailure("lost close failure") } catch TerminalGateError.close {}
@@ -461,7 +452,7 @@ fileprivate func terminalAcknowledgementCases() async throws {
                     return 0
                 }, freeFunc: { _ in freed.fire() },
                 liftFunc: { _ -> __UniffiStreamNext<Int> in throw TerminalGateError.lift }, errorHandler: nil)
-        }, cancel: { _ in }, close: { _ in
+        }, close: { _ in
             precondition(freed.isSet && returned.isSet && !closed.isSet)
             closed.fire()
         })
@@ -477,7 +468,7 @@ fileprivate func terminalAcknowledgementCases() async throws {
         let nextEntered = Signal(), closed = Signal()
         let stream = UniFfiStream<Int>(rustSubscriptionHandle: 23, next: { _ in
             nextEntered.fire(); return .item(1)
-        }, cancel: { _ in }, close: { _ in
+        }, close: { _ in
             precondition(!closed.isSet); closed.fire()
         })
         if pulled {
@@ -489,7 +480,7 @@ fileprivate func terminalAcknowledgementCases() async throws {
         precondition(closed.isSet && nextEntered.isSet == pulled)
         print("PASS native nonterminal/uncollected close preserved: pulled=\(pulled)")
     }
-    print("9 opt3 native terminal ACK scenarios passed")
+    print("10 opt3 native terminal ACK scenarios passed")
 }
 
 fileprivate func mergedRustFrameCases() async throws {
@@ -523,7 +514,7 @@ fileprivate func mergedRustFrameCases() async throws {
         let closed = Signal()
         weak var released: UniFfiStreamState<Int>?
         do {
-            let state = UniFfiStreamState<Int>(handle: 42, next: { _ in .done }, cancel: { _ in }, close: { _ in closed.fire() }, execution: .rustSubscription)
+            let state = UniFfiStreamState<Int>(handle: 42, next: { _ in .done }, close: { _ in closed.fire() }, execution: .rustSubscription)
             released = state
         }
         await closed.wait()
@@ -613,19 +604,17 @@ fileprivate func consumingTerminalCases() async throws {
                     let value = Opt7OwnedValue { disposed.fire() }
                     entered.fire(); release.wait(); return value
                 }, errorHandler: nil))
-        }, cancel: { _ in }, close: { _ in
-            precondition(returned.isSet && disposed.isSet)
-            closed.fire()
-        })
+        }, close: { _ in closed.fire() })
         let worker = Task { var iterator = stream.makeAsyncIterator(); return try await iterator.next() }
         await entered.wait()
         stream.cancel()
         let closer = Task { try await stream.close() }
-        precondition(!returned.isSet && !disposed.isSet && !closed.isSet)
+        await closed.wait()
+        precondition(!returned.isSet && !disposed.isSet)
         release.signal()
         do { _ = try await worker.value; preconditionFailure("cancel delivered item") } catch is CancellationError {}
         try await closer.value
-        precondition(closed.isSet)
+        precondition(returned.isSet && disposed.isSet)
         print("PASS opt8 native free does not ACK host lift/frame or unclaimed value")
     }
     precondition(uniffiContinuationHandleMap.count == 0)

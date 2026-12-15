@@ -138,6 +138,13 @@ where
         Ok(<Self as Lower<UT>>::lower(value))
     }
     fn handle_failed_lift(error: LiftArgsError) -> Result<Self::ReturnType, RustCallError> {
+        // A business error is a successful Step::Error. Reserve next's ordinary
+        // call-error channel for the failed close that consumed the subscription.
+        // Cancellation, panics and invalid pulls keep their own statuses.
+        #[cfg(feature = "async-runtime")]
+        if error.error.is::<CleanupFailed>() {
+            return Err(RustCallError::Error(RustBuffer::default()));
+        }
         if error.error.is::<StreamCancelled>() {
             Err(RustCallError::Cancelled)
         } else {

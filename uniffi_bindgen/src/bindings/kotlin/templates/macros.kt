@@ -108,7 +108,7 @@
                     { _ -> throw InternalException("infallible stream returned a business error") },
                     {%- endif %}
                 ) },
-                UniffiNullRustCallStatusErrorHandler,
+                UniffiStreamNextErrorHandler,
             )
         },
         closeSubscription = {
