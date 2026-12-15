@@ -13,6 +13,8 @@ from pathlib import Path
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
+import harmony
+
 HERE = Path(__file__).resolve().parent
 
 
@@ -134,22 +136,33 @@ def binding_digest(root, platform):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("platform", choices=["android", "ios"])
-    parser.add_argument("--device", required=True)
-    for name in ["bindings", "library", "example"]:
-        parser.add_argument("--" + name, type=lambda value: Path(value).resolve(strict=True), required=True)
+    platforms = parser.add_subparsers(dest="platform", required=True)
+    for platform, suffixes in {"android": (".so", ".kt"), "ios": (".a", ".swift"),
+                               "harmony": (".har", ".ets")}.items():
+        target = platforms.add_parser(platform)
+        target.set_defaults(suffixes=suffixes)
+        target.add_argument("--device", required=True)
+        files = ["library", "example"] if platform == "harmony" else ["library", "example", "bindings"]
+        for name in files:
+            target.add_argument("--" + name, type=lambda value: Path(value).resolve(strict=True), required=True)
     args = parser.parse_args()
-    if not args.bindings.is_dir() or not args.library.is_file() or not args.example.is_file():
-        parser.error("Expected a bindings directory, one library and one example source file")
-    suffixes = (".a", ".swift") if args.platform == "ios" else (".so", ".kt")
-    if (args.library.suffix, args.example.suffix) != suffixes:
-        parser.error(f"Expected a {suffixes[0]} library and a {suffixes[1]} example")
+    if not args.library.is_file() or not args.example.is_file() or (
+            args.library.suffix, args.example.suffix) != args.suffixes:
+        parser.error(f"Expected a {args.suffixes[0]} library and a {args.suffixes[1]} example")
     inputs = dict(platform=args.platform, example=args.example.name, example_sha256=digest(args.example),
-                  bindings_sha256=binding_digest(args.bindings, args.platform), library_sha256=digest(args.library))
+                  library_sha256=digest(args.library))
     app = "org.uniffi.example.x" + uuid.uuid4().hex
     with tempfile.TemporaryDirectory(prefix="uniffi-example-") as tmp:
-        run = ios if args.platform == "ios" else android
-        lines = run(args, Path(tmp), app)
+        if args.platform == "harmony":
+            report, device = harmony.run(args, Path(tmp), app)
+            lines = check(report)
+            inputs.update(**device, bundle=app, report_sha256=hashlib.sha256(report.encode()).hexdigest())
+        else:
+            if not args.bindings.is_dir():
+                parser.error("Expected a bindings directory")
+            inputs.update(bindings_sha256=binding_digest(args.bindings, args.platform))
+            run = ios if args.platform == "ios" else android
+            lines = run(args, Path(tmp), app)
     print(json.dumps(dict(**inputs, results=lines), ensure_ascii=False))
 
 
