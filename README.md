@@ -25,7 +25,11 @@ written once in Rust, auto-generated bindings allow that functionality to be cal
 from both Kotlin (for Android apps) and Swift (for iOS apps).
 It also has a growing community of users shipping various cool things to many users.
 
-UniFFI comes with support for **Kotlin**, **Swift**, **Python** and **Ruby** with 3rd party bindings available for **C#** and **Golang**.
+This fork includes bindings for **Kotlin**, **Swift**, **Python** and **Ruby**.
+It also generates **JavaScript/TypeScript** bindings for Node.js, browsers
+(WebAssembly) and Electron, and **ArkTS** bindings for HarmonyOS. See the
+[JavaScript and ArkTS guide](docs/manual/src/javascript/contract.md) for platform
+setup, stream handling and resource lifetimes.
 Additional foreign language bindings can be developed externally and we welcome contributions to list them here.
 See [Third-party foreign language bindings](#third-party-foreign-language-bindings).
 
@@ -56,7 +60,7 @@ Other tools we know of which try and solve a similarly shaped problem are:
 
 ## Third-party foreign language bindings
 
-* [Javascript bindings](https://github.com/jhugman/uniffi-bindgen-react-native): running in a web page, targeting WASM; and React Native targeting Android, iOS. The repository contains tooling to generate bindings for [Hermes](https://github.com/facebook/hermes), [creating Turbo Modules](https://reactnative.dev/blog/2024/10/23/the-new-architecture-is-here#new-native-modules), and for creating a [`wasm-bindgen` bindings crate](https://rustwasm.github.io/wasm-bindgen).
+* [React Native and WebAssembly bindings](https://github.com/jhugman/uniffi-bindgen-react-native) for Android, iOS and the web. The repository contains tooling to generate bindings for [Hermes](https://github.com/facebook/hermes), [creating Turbo Modules](https://reactnative.dev/blog/2024/10/23/the-new-architecture-is-here#new-native-modules), and for creating a [`wasm-bindgen` bindings crate](https://rustwasm.github.io/wasm-bindgen).
 * [Kotlin Multiplatform support (Gobley)](https://github.com/gobley/gobley). The repository contains Kotlin Multiplatform bindings generation for UniFFI, letting you target both JVM and Native.
 * [Go bindings](https://github.com/NordSecurity/uniffi-bindgen-go)
 * [C# bindings](https://github.com/NordSecurity/uniffi-bindgen-cs)

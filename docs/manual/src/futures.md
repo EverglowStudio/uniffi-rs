@@ -126,12 +126,17 @@ can move its input producer into a returned stream; that subscription then
 keeps the producer alive until it ends or closes.
 
 Use one consumption loop per subscription, with at most one pending `next()`.
-There is no prefetch or unbounded bridge queue. Closing requests cancellation
-and waits for stream destruction and registered asynchronous cleanup. An
-interrupted pending pull reports framework cancellation; it is not a business
-error or a normally produced end marker. In JavaScript, await `stream.cancel()`
-to confirm closure, or call `return()` on the iterator obtained from
-`stream[Symbol.asyncIterator]()`. Creating a stream does not start polling it.
+Creating a stream does not start polling it. There is no prefetch or unbounded
+bridge queue. Explicit cancellation that interrupts a pending pull reports
+framework cancellation. To stop a subscription and wait for producer destruction
+and registered cleanup, use the operation for your binding.
+
+| Binding | Wait for stream cleanup | Early exit |
+| --- | --- | --- |
+| Swift | `try await values.close()` | `values.cancel()` and iterator destruction only request cancellation. |
+| Kotlin JNA and JNI | `values.close()` | Collection awaits cleanup in `finally`, including after `take(1)`. |
+| JavaScript / TypeScript | `await values.cancel()` | Breaking out of `for await` awaits cleanup. |
+| ArkTS | `await values.cancel()` | Use `finally` around manual pulls. |
 
 The exported call, the host wrapper, the Rust producer body, and each producer
 poll are separate events. In `fixtures/output-streams`, Swift/JNA synchronous
@@ -142,12 +147,23 @@ This does not promise that SDK business objects
 or state are initialized lazily. UniFFI delivers the producer's actual items,
 Done, and Error; it does not insert a Ready event or an initial snapshot.
 
-Releasing an FFI object reference (`destroy` in Kotlin, `dispose` in JS, or ARC
-release in Swift) is distinct from closing a subscription or invoking an SDK's
-business `close` method. Whether a stream retains its originating object depends
-on the Rust implementation. Object release does not imply that all its streams
-close. The output-stream fixture, for example, returns a stream that owns a
-copied probe id and can outlive the object.
+### Subscriptions and resource ownership
+
+Close subscriptions you own before releasing resources they depend on, unless
+the SDK specifies a different order. Releasing an ordinary object reference
+does not guarantee its streams will end. For example, the output-stream
+fixture copies a probe ID into the stream, so it can outlive the object.
+Swift uses ARC for ordinary references. For deterministic release in Kotlin
+use `owner.destroy()`, or in JavaScript use `releaseReference(owner)` from
+`platform.js`.
+
+For a resource configured with `close_methods = { Client = "close" }` under
+`[bindings.lifecycle]`, use `try await client.close()` in Swift, `client.close()`
+in Kotlin or `await client.close()` in JavaScript and ArkTS. This operation
+releases the wrapper's Rust reference even if cleanup fails. No separate
+reference release is needed. A method name alone does not establish this
+contract. See the [Swift](swift/overview.md), [Kotlin](kotlin/lifetimes.md)
+and [JavaScript](javascript/contract.md) lifetime guides.
 
 ### Local objects
 
@@ -224,57 +240,56 @@ do {
 try await values.close()
 ```
 
-Task cancellation reaches Rust. `values.cancel()` only requests cancellation;
-`try await values.close()` waits for the pending pull and producer cleanup.
-Explicitly close on early exit instead of relying on iterator destruction.
-A second iterator is rejected on its first `next()`; iterator copies share one
-subscription and cannot overlap pulls. Destruction requests cancellation but
-cannot synchronously acknowledge cleanup.
+Task cancellation reaches Rust. After a `break`, or before an early `return`,
+await `values.close()` to join the pending pull and producer cleanup. Even a
+cancelled task can await this shared close. Repeated calls observe the same
+outcome, including cleanup failure. The `catch` above uses `try?` to preserve
+the original error. A second iterator is rejected on its first `next()`.
+Iterator copies share one subscription and cannot overlap pulls.
 
 ### Kotlin JNA and JNI
 
 ```kotlin
 // Import the generated functions and kotlinx.coroutines / flow helpers.
-// JNI additionally needs: import uniffi.close
 coroutineScope {
     val call = launch { println(ready(7u)) }
     call.cancelAndJoin()
 }
 val values = canonicalInfallible()
-try {
-    values.take(1).collect { println(it) }
-} finally {
-    values.close()
-}
+values.take(1).collect { println(it) }
 ```
 
 Both backends expose suspend calls and Flow consumption. JNA returns
 `UniFfiStream<UInt>`, which implements `Flow` and has a suspend `close` member.
-JNI declares `Flow<UInt>` and supplies `uniffi.close` for generated Rust flows;
-this extension is not a close operation for arbitrary application flows.
+JNI declares `Flow<UInt>`. Each subscription allows one collection. Collection
+awaits cleanup on completion, failure or interruption, including `take(1)`.
 Cancelling the calling Job requests Rust cancellation, and its join waits for
-registered cleanup. Flow collection also closes on completion or interruption.
+registered cleanup.
+
+If you skip collection, call `values.close()`. For JNI, import `uniffi.close`.
+This extension only supports the original generated flow. Operators such as
+`map` or `take` return a different flow. Both backends run close in
+`NonCancellable` internally, so a
+cancelled coroutine can still wait for cleanup. Repeated calls share the
+outcome, including cleanup failure.
 
 For JNA, ordinary Rust object public interfaces also retain `UniFfiStream` for
 both synchronous and suspend stream-returning methods. For example, the
 `fixtures/output-streams` generated API supports this without a cast:
 
 ```kotlin
-val api: StreamOwnerInterface = StreamOwner("example")
-val values = api.values(3u)
+val owner = StreamOwner("example")
 try {
-    values.take(1).collect { println(it) }
+    val api: StreamOwnerInterface = owner
+    api.values(3u).take(1).collect { println(it) }
 } finally {
-    values.close()
+    owner.destroy()
 }
-// Release the owned StreamOwner reference separately when it is no longer needed.
 ```
 
-Each generated JNA subscription permits one `collect` only, including after a
-terminal error. Its `finally` waits for cleanup in a non-cancellable context;
-`take(1)` therefore returns after native stream release. Host callback interfaces
-and foreign-implementable traits still accept application-produced `Flow` return
-values; they do not require applications to construct a native stream handle.
+Host callback interfaces and foreign-implementable traits still accept
+application-produced `Flow` return values. Applications do not need to
+construct a native stream handle.
 
 The JNI cancellation bridge uses `kotlinx.coroutines`' internal cancelling-handler
 API, with the opt-in contained in the generated runtime. It is validated with
@@ -293,28 +308,25 @@ controller.abort();
 try { console.log(await call); } catch (error) { console.error(error); }
 
 const values = api.canonicalInfallible();
-try {
-  for await (const value of values) { console.log(value); break; }
-} finally {
-  await values.cancel();
-}
+for await (const value of values) { console.log(value); break; }
 ```
 
 Use the selected platform entrypoint; Browser initialization and Electron's
 renderer bridge are described in the [JavaScript contract](javascript/contract.md).
 `CallOptions` is the final argument of an asynchronous call, not an argument to
-`stream.next()`. `for await` early exit calls the iterator's `return()`; explicit
-`cancel()` is also awaitable and idempotent. The stream declaration does not
-expose a direct `return()` or `throw()` method.
-The ECMAScript stream returns itself from `Symbol.asyncIterator`: repeated calls
-share its cursor, and overlapping `next()` calls reject with
-`UniffiStreamConcurrentNext`. It is not a multicast or replayable source. After
-a terminal item error, subsequent pulls are Done without polling Rust again.
-A second traversal after Done or Error is empty and does not restart the
-producer; unlike Swift/Kotlin, JS does not reject merely obtaining the same
-iterator again. Use only one consumption loop for that shared cursor.
-When cancelling a manual pending `next()`, observe its rejection as well as
-awaiting `cancel()`; the interrupted pull reports `UniffiCancelled`.
+`stream.next()`. On `break`, `for await` calls and awaits the iterator's
+`return()`, which awaits the same idempotent cancellation as `values.cancel()`.
+For manual pulls, use `await values.cancel()`. The public `UniFfiStream<T>`
+type exposes `next()`, `cancel()` and `[Symbol.asyncIterator]()`. Its iterator
+type declares `return` as optional. The generated runtime supplies `return()`
+and returns the stream itself as the iterator. It does not implement `throw()`.
+
+All iterators share one cursor. Overlapping pulls reject with
+`error.errorName === "UniffiStreamConcurrentNext"`. A second traversal after
+Done or Error is empty. When cancelling a pending `next()`, observe its
+rejection as well as awaiting `cancel()`. An interrupted pull reports
+`UniffiCancelled`. Normal shutdown of a configured owner ends its owned
+streams with `done: true` after cleanup.
 
 ### ArkTS / Harmony
 
@@ -458,8 +470,9 @@ are not rolled back.
 JavaScript asynchronous calls accept a final `{ signal: AbortSignal }` option.
 Their promises settle after Rust and bridge cleanup is confirmed. Cancelling a
 subscription stops that subscription, rather than an independently owned
-account or background task. A session's `close()` also waits for its active
-calls and resources.
+account or background task. To shut down the shared JavaScript session,
+use `await close()` imported from the generated `platform.js`. It rejects
+new work and waits for active calls, callbacks and stream cleanup.
 
 Native language cancellation integration is documented with each binding.
 A plain Rust task handle detaches on Drop; use `TaskHandle::cancel_and_wait()`
