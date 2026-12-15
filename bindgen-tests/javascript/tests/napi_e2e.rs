@@ -283,6 +283,14 @@ fn final_runtime_matrix_napi_executes_tagged_steps_typed_payloads_and_native_dro
     );
 
     let manifest = host_dir.join("napi/Cargo.toml");
+    // A public record can contain a Map. Compile with the consumer lint
+    // enabled so the adapter type must be as visible as that field.
+    let contents = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(
+        &manifest,
+        format!("{contents}\n[lints.rust]\nprivate_interfaces = \"deny\"\n"),
+    )
+    .unwrap();
     let target_dir = shared_cargo_target_dir("native");
     let _target_lock = shared_cargo_target_lock("native");
     let build = run_cargo_build(&manifest, &[], &target_dir)

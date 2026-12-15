@@ -2296,7 +2296,7 @@ fn render_temporal_helpers(flavor: NativeFlavor) -> Result<String> {
         // keep that distinction in an engine-private carrier and convert to
         // the core HashMap only at the typed operation boundary.
         #[derive(Clone, Debug)]
-        struct __UniffiNapiMap<K, V>(::std::collections::HashMap<K, V>);
+        pub struct __UniffiNapiMap<K, V>(::std::collections::HashMap<K, V>);
 
         impl<K, V> TypeName for __UniffiNapiMap<K, V> {
             fn type_name() -> &'static str { "Map" }
