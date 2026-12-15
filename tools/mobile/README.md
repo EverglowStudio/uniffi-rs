@@ -34,3 +34,23 @@ python3 tools/mobile/run.py android --device "$EMULATOR_SERIAL" \
 The result includes SHA-256 digests for the example, generated source set and native library.
 The host reads a new in-app report and also checks the Android foreground accessibility tree.
 It never boots a simulator, selects a device implicitly or signs with a distribution identity.
+
+### Build from a Cargo library
+
+Use the simulator and toolchain setup above, a library crate with a Cargo lock
+file, and the path to the matching `uniffi-bindgen` executable. Android requires
+`ANDROID_NDK_HOME` (tested with r27c) and the `aarch64-linux-android` Rust
+target. For iOS install the `aarch64-apple-ios-sim` target. The build selects
+`cdylib` for Android and `staticlib` for iOS without changing `Cargo.toml`.
+
+```sh
+python3 tools/mobile/build.py android --device "$EMULATOR_SERIAL" \
+  --manifest-path path/to/sdk/Cargo.toml --generator path/to/uniffi-bindgen --example Example.kt
+python3 tools/mobile/build.py ios --device "$SIMULATOR_UDID" \
+  --manifest-path path/to/sdk/Cargo.toml --generator path/to/uniffi-bindgen --example Example.swift
+```
+
+Use `--no-default-features` or `--features feature1,feature2` for a specific SDK
+configuration. The script uses the Cargo lock file and generates bindings from
+the very library that goes into the app. It keeps Cargo outputs in the project's
+target directory and removes the temporary bindings when the app exits.
