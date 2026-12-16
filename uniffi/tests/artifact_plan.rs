@@ -99,6 +99,60 @@ fn cli(root: &Path, action: &str) -> Command {
     command
 }
 
+// The caller and child workspaces deliberately expose the same library name.
+fn native_artifacts(root: &Path) -> Command {
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"
+        [workspace]
+        [package]
+        name = "caller"
+        version = "0.1.0"
+        edition = "2021"
+        [lib]
+        name = "plan_ffi"
+        path = "caller.rs"
+    "#,
+    )
+    .unwrap();
+    fs::write(root.join("caller.rs"), "").unwrap();
+    fs::write(
+        root.join("uniffi.toml"),
+        "[bindings.swift]\nmodule_name = 'Caller'\n[bindings.kotlin]\npackage_name = 'caller.sample'",
+    )
+    .unwrap();
+    fs::write(
+        root.join("core/uniffi.toml"),
+        r#"
+        [bindings.swift]
+        module_name = "Selected"
+        ffi_module_filename = "Bridge"
+        [bindings.kotlin]
+        package_name = "selected.sample"
+    "#,
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_uniffi-bindgen"));
+    command
+        .current_dir(root)
+        .args([
+            "artifacts",
+            "build",
+            "--manifest-path",
+            "core/Cargo.toml",
+            "--no-format",
+            "--cargo-feature",
+            "exported",
+            "--managed-layout",
+            "--package-dir",
+            "package",
+        ])
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_TARGET_DIR", root.join("cache/native"))
+        .env_remove("CARGO_BUILD_BUILD_DIR");
+    command
+}
+
 fn wasm(root: &Path, action: &str) -> Command {
     let mut command = cli(root, action);
     command
@@ -439,6 +493,120 @@ fn preview_and_build_share_the_resolved_wasm_host() {
     assert!(!stale.status.success());
     assert!(stale.stdout.is_empty());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("Cargo did not emit one"));
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires Xcode and the Apple Silicon macOS Rust target"]
+fn native_xcframework_uses_the_selected_swift_module_and_header() {
+    let temp = fixture();
+    let root = temp.path();
+    success(
+        native_artifacts(root)
+            .args([
+                "--target",
+                "apple",
+                "--apple-target",
+                "aarch64-apple-darwin",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let package = root.join("package/artifacts/apple");
+    let framework = package.join("plan_ffi.xcframework/macos-arm64/SelectedFFI.framework");
+    assert!(framework.join("Headers/Bridge.h").is_file());
+    let map = fs::read_to_string(framework.join("Modules/module.modulemap")).unwrap();
+    assert!(map.contains("framework module SelectedFFI"));
+    assert!(map.contains("header \"Bridge.h\""));
+    let manifest = fs::read_to_string(package.join("Package.swift")).unwrap();
+    assert!(manifest.contains("name: \"SelectedFFI\""));
+    assert!(manifest.contains("dependencies: [\"SelectedFFI\"]"));
+    assert!(package
+        .join("Sources/PlanningCoreApple/Selected.swift")
+        .is_file());
+
+    let consumer = root.join("consumer");
+    fs::create_dir_all(consumer.join("Sources/Check")).unwrap();
+    fs::write(
+        consumer.join("Package.swift"),
+        r#"// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "Consumer",
+    platforms: [.macOS(.v15)],
+    dependencies: [.package(path: "../package/artifacts/apple")],
+    targets: [.executableTarget(name: "Check", dependencies: [
+        .product(name: "PlanningCoreApple", package: "apple")
+    ])]
+)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        consumer.join("Sources/Check/main.swift"),
+        "import PlanningCoreApple\nprecondition(addTwo(n: 40) == 42)\n",
+    )
+    .unwrap();
+    success(
+        Command::new("swift")
+            .current_dir(consumer)
+            .args(["run", "--disable-sandbox", "-j", "2", "Check"])
+            .output()
+            .unwrap(),
+    );
+}
+
+#[test]
+#[ignore = "requires the ARM64 Android Rust target and Android NDK"]
+fn native_aar_uses_the_selected_kotlin_package() {
+    use std::io::Read;
+
+    let temp = fixture();
+    let root = temp.path();
+    let aar = "package/artifacts/android/bindings.aar";
+    let mut command = native_artifacts(root);
+    command.args([
+        "--target",
+        "android",
+        "--android-abi",
+        "arm64-v8a",
+        "--android-aar-out",
+        aar,
+    ]);
+    let check = |command: &mut Command, package: &str| {
+        success(command.output().unwrap());
+        let mut archive = zip::ZipArchive::new(fs::File::open(root.join(aar)).unwrap()).unwrap();
+        assert!(
+            archive
+                .by_name("jni/arm64-v8a/libplan_ffi.so")
+                .unwrap()
+                .size()
+                > 0
+        );
+        let mut read = |path: &str| {
+            let mut text = String::new();
+            archive
+                .by_name(path)
+                .unwrap()
+                .read_to_string(&mut text)
+                .unwrap();
+            text
+        };
+        let source = format!("kotlin/{}/plan_ffi.kt", package.replace('.', "/"));
+        assert!(read(&source).contains(&format!("package {package}")));
+        assert!(read("AndroidManifest.xml").contains(&format!("package=\"{package}\"")));
+        assert_eq!(
+            read("proguard.txt"),
+            format!("-keep class {package}.** {{ *; }}\n")
+        );
+    };
+    check(&mut command, "selected.sample");
+    fs::write(
+        root.join("config.toml"),
+        "[crates.plan_ffi.bindings.kotlin]\npackage_name = 'global.sample'",
+    )
+    .unwrap();
+    check(command.args(["--config", "config.toml"]), "global.sample");
 }
 
 #[cfg(target_os = "macos")]
