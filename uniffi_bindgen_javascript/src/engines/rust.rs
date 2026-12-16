@@ -4635,7 +4635,7 @@ fn render_operation_helpers_for(
                 };
                 let carrier =
                     napi_carrier_type_for(&value_binding, package.rust.named_types(), flavor)?;
-                let core = syn_type(&binding.rust_type, flavor.prefix())?;
+                let core = core_type_for_binding(package, &value_binding)?;
                 let expression = lift_expr(&value_binding, quote!(value), flavor)?;
                 let name = ident_for_helper(operation.operation_id.index(), "return", "lift");
                 source.extend(quote! {
@@ -5740,7 +5740,7 @@ fn napi_operation(
                     napi_uniffi_engine::ReturnBinding::U64BigInt
                 }
             }
-            Some(binding) if matches!(binding.carrier, RustCarrier::OpaqueHandle) => {
+            Some(binding) if matches!(binding.conversion, ConversionRecipe::Object(_)) => {
                 napi_uniffi_engine::ReturnBinding::ObjectLease {
                     carrier_type: return_type.expect("object carrier type"),
                     lift: path_for_helper(operation.operation_id.index(), "return", "lift"),
@@ -6270,7 +6270,7 @@ fn ohos_operation(
                     napi_ohos_uniffi_engine::OhosReturnBinding::U64BigInt
                 }
             }
-            Some(binding) if matches!(binding.carrier, RustCarrier::OpaqueHandle) => {
+            Some(binding) if matches!(binding.conversion, ConversionRecipe::Object(_)) => {
                 napi_ohos_uniffi_engine::OhosReturnBinding::ObjectLease {
                     carrier_type: return_type.expect("object carrier type"),
                     lift: path_for_helper(operation.operation_id.index(), "return", "lift"),
@@ -8652,6 +8652,67 @@ namespace callback_errors {
                 && site.type_id == object_id.index()
                 && site.ownership == wasm_bindgen_uniffi_engine::WasmOwnership::Owned
         }));
+    }
+
+    #[test]
+    fn native_fallible_optional_object_return_preserves_nested_lease() {
+        use napi_uniffi_engine::napi_family_core::ValuePathSegment as Segment;
+
+        let ci = ComponentInterface::from_webidl(
+            r#"
+            [Error] enum Failure { "Closed" };
+            interface Counter {
+                constructor();
+                [Throws=Failure] Counter? get_other();
+            };
+            namespace optional_object {};
+            "#,
+            "optional_object",
+        )
+        .unwrap();
+        let mut component = Component {
+            ci,
+            config: JsConfig::default(),
+        };
+        component.ci.derive_ffi_funcs().unwrap();
+        let package = normalize(BindingInput::new(&[component])).unwrap();
+        let method = package.rust.engines[&EngineKind::Napi]
+            .operations
+            .iter()
+            .find(|operation| operation.kind == OperationKind::Method)
+            .unwrap();
+        let resources = operation_result_resources(&package, method).unwrap();
+        assert_eq!(resources.len(), 1);
+        assert_eq!(
+            resources[0].path.segments(),
+            [Segment::Return, Segment::Optional]
+        );
+        assert_eq!(resources[0].binding.kind, FamilyResourceKind::Object);
+        assert_eq!(
+            resources[0].binding.ownership,
+            FamilyResourceOwnership::Owned
+        );
+
+        let check = |source: String| {
+            let name = ident_for_helper(method.operation_id.index(), "return", "lift");
+            let lift = syn::parse_file(&source)
+                .unwrap()
+                .items
+                .into_iter()
+                .find_map(|item| match item {
+                    syn::Item::Fn(item) if item.sig.ident == name => Some(item),
+                    _ => None,
+                })
+                .expect("optional object return needs an operation lift");
+            assert!(compact_local(&lift.sig.inputs).contains("Option<std::sync::Arc<"));
+            assert!(
+                compact_local(&lift.sig.output).contains("Result<Option<__UniffiNapiObjectLease>,")
+            );
+            assert!(compact_local(&lift.block).contains("__uniffi_lift_type_"));
+        };
+        check(napi_source(&package).unwrap());
+        #[cfg(feature = "ohos")]
+        check(ohos_source(&package).unwrap());
     }
 
     #[test]

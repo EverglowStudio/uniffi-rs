@@ -666,6 +666,14 @@ impl MatrixBuffer {
     pub fn buffer_value(&self) -> String {
         "object-buffer".to_owned()
     }
+
+    pub fn optional_buffer(&self, index: u32) -> Result<Option<Arc<MatrixBuffer>>, Failure> {
+        match index {
+            0 => Ok(None),
+            1 => Ok(Some(Self::with_probe("object-optional"))),
+            value => Err(Failure::Bad { node: MatrixNode { value, next: None } }),
+        }
+    }
 }
 
 #[derive(Clone, Debug, uniffi::Error)]
@@ -1279,6 +1287,19 @@ const bufferEnumResult = await enums.next();
 assert(bufferEnumResult.done === false && bufferEnumResult.value.tag === "Buffer",
   "public enum stream item preserves Buffer identifier");
 assert((await enums.next()).done === true, "public enum stream reaches Done");
+
+api.resetProbe("object-optional");
+const owner = api.MatrixBuffer.new();
+assert(owner.optionalBuffer(0) === null, "absent object returns null");
+throws(() => owner.optionalBuffer(2), (error) =>
+  error instanceof api.Failure && error.variant === "Bad" && error.data.node.value === 2);
+const optional = owner.optionalBuffer(1);
+platform.releaseReference(owner);
+assert(optional?.napiValue() === 17, "optional object owns its lease independently of the receiver");
+assert(api.probeSnapshot("object-optional").objectDrops === 0n, "optional object remains live");
+platform.releaseReference(optional);
+platform.releaseReference(optional);
+assert(api.probeSnapshot("object-optional").objectDrops === 1n, "optional object drops once");
 
 api.resetProbe("object-live");
 const buffers = api.bufferItems("object-live");
