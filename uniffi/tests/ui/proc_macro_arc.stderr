@@ -2,9 +2,18 @@ error[E0277]: the trait bound `Foo: FfiConverterArc<UniFfiTag>` is not satisfied
   --> tests/ui/proc_macro_arc.rs:10:1
    |
 10 | #[uniffi::export]
-   | ^^^^^^^^^^^^^^^^^ the trait `FfiConverterArc<UniFfiTag>` is not implemented for `Foo`
+   | ^^^^^^^^^^^^^^^^^ unsatisfied trait bound
    |
-   = help: the trait `FfiConverterArc<UT>` is implemented for `LocalObject<T>`
+help: the trait `FfiConverterArc<UniFfiTag>` is not implemented for `Foo`
+  --> tests/ui/proc_macro_arc.rs:8:1
+   |
+ 8 | pub struct Foo;
+   | ^^^^^^^^^^^^^^
+help: the trait `FfiConverterArc<UT>` is implemented for `LocalObject<T>`
+  --> $WORKSPACE/uniffi_core/src/local_object.rs
+   |
+   | unsafe impl<UT, T: LocalObjectType<UT>> FfiConverterArc<UT> for LocalObject<T> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    = note: required for `Arc<Foo>` to implement `FfiConverter<UniFfiTag>`
    = note: required for `Arc<Foo>` to implement `uniffi::Lower<UniFfiTag>`
    = note: required for `Arc<Foo>` to implement `LowerReturn<UniFfiTag>`
@@ -14,9 +23,18 @@ error[E0277]: the trait bound `Foo: FfiConverterArc<UniFfiTag>` is not satisfied
   --> tests/ui/proc_macro_arc.rs:11:18
    |
 11 | fn make_foo() -> Arc<Foo> {
-   |                  ^^^^^^^^ the trait `FfiConverterArc<UniFfiTag>` is not implemented for `Foo`
+   |                  ^^^^^^^^ unsatisfied trait bound
    |
-   = help: the trait `FfiConverterArc<UT>` is implemented for `LocalObject<T>`
+help: the trait `FfiConverterArc<UniFfiTag>` is not implemented for `Foo`
+  --> tests/ui/proc_macro_arc.rs:8:1
+   |
+ 8 | pub struct Foo;
+   | ^^^^^^^^^^^^^^
+help: the trait `FfiConverterArc<UT>` is implemented for `LocalObject<T>`
+  --> $WORKSPACE/uniffi_core/src/local_object.rs
+   |
+   | unsafe impl<UT, T: LocalObjectType<UT>> FfiConverterArc<UT> for LocalObject<T> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    = note: required for `Arc<Foo>` to implement `FfiConverter<UniFfiTag>`
    = note: required for `Arc<Foo>` to implement `uniffi::TypeId<UniFfiTag>`
 
@@ -24,9 +42,18 @@ error[E0277]: the trait bound `child::Foo: FfiConverterArc<UniFfiTag>` is not sa
   --> tests/ui/proc_macro_arc.rs:20:5
    |
 20 |     #[uniffi::export]
-   |     ^^^^^^^^^^^^^^^^^ the trait `FfiConverterArc<UniFfiTag>` is not implemented for `child::Foo`
+   |     ^^^^^^^^^^^^^^^^^ unsatisfied trait bound
    |
-   = help: the trait `FfiConverterArc<UT>` is implemented for `LocalObject<T>`
+help: the trait `FfiConverterArc<UniFfiTag>` is not implemented for `child::Foo`
+  --> tests/ui/proc_macro_arc.rs:18:5
+   |
+18 |     enum Foo {}
+   |     ^^^^^^^^
+help: the trait `FfiConverterArc<UT>` is implemented for `LocalObject<T>`
+  --> $WORKSPACE/uniffi_core/src/local_object.rs
+   |
+   | unsafe impl<UT, T: LocalObjectType<UT>> FfiConverterArc<UT> for LocalObject<T> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    = note: required for `Arc<child::Foo>` to implement `FfiConverter<UniFfiTag>`
    = note: required for `Arc<child::Foo>` to implement `Lift<UniFfiTag>`
    = note: this error originates in the attribute macro `uniffi::export` (in Nightly builds, run with -Z macro-backtrace for more info)
@@ -35,9 +62,18 @@ error[E0277]: the trait bound `child::Foo: FfiConverterArc<UniFfiTag>` is not sa
   --> tests/ui/proc_macro_arc.rs:21:22
    |
 21 |     fn take_foo(foo: Arc<Foo>) {
-   |                      ^^^^^^^^ the trait `FfiConverterArc<UniFfiTag>` is not implemented for `child::Foo`
+   |                      ^^^^^^^^ unsatisfied trait bound
    |
-   = help: the trait `FfiConverterArc<UT>` is implemented for `LocalObject<T>`
+help: the trait `FfiConverterArc<UniFfiTag>` is not implemented for `child::Foo`
+  --> tests/ui/proc_macro_arc.rs:18:5
+   |
+18 |     enum Foo {}
+   |     ^^^^^^^^
+help: the trait `FfiConverterArc<UT>` is implemented for `LocalObject<T>`
+  --> $WORKSPACE/uniffi_core/src/local_object.rs
+   |
+   | unsafe impl<UT, T: LocalObjectType<UT>> FfiConverterArc<UT> for LocalObject<T> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    = note: required for `Arc<child::Foo>` to implement `FfiConverter<UniFfiTag>`
    = note: required for `Arc<child::Foo>` to implement `uniffi::TypeId<UniFfiTag>`
 
@@ -45,9 +81,18 @@ error[E0277]: the trait bound `Foo: FfiConverterArc<UniFfiTag>` is not satisfied
   --> tests/ui/proc_macro_arc.rs:10:1
    |
 10 | #[uniffi::export]
-   | ^^^^^^^^^^^^^^^^^ the trait `FfiConverterArc<UniFfiTag>` is not implemented for `Foo`
+   | ^^^^^^^^^^^^^^^^^ unsatisfied trait bound
    |
-   = help: the trait `FfiConverterArc<UT>` is implemented for `LocalObject<T>`
+help: the trait `FfiConverterArc<UniFfiTag>` is not implemented for `Foo`
+  --> tests/ui/proc_macro_arc.rs:8:1
+   |
+ 8 | pub struct Foo;
+   | ^^^^^^^^^^^^^^
+help: the trait `FfiConverterArc<UT>` is implemented for `LocalObject<T>`
+  --> $WORKSPACE/uniffi_core/src/local_object.rs
+   |
+   | unsafe impl<UT, T: LocalObjectType<UT>> FfiConverterArc<UT> for LocalObject<T> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    = note: required for `Arc<Foo>` to implement `FfiConverter<UniFfiTag>`
    = note: this error originates in the attribute macro `uniffi::export` (in Nightly builds, run with -Z macro-backtrace for more info)
 
@@ -55,9 +100,18 @@ error[E0277]: the trait bound `child::Foo: FfiConverterArc<UniFfiTag>` is not sa
   --> tests/ui/proc_macro_arc.rs:20:5
    |
 20 |     #[uniffi::export]
-   |     ^^^^^^^^^^^^^^^^^ the trait `FfiConverterArc<UniFfiTag>` is not implemented for `child::Foo`
+   |     ^^^^^^^^^^^^^^^^^ unsatisfied trait bound
    |
-   = help: the trait `FfiConverterArc<UT>` is implemented for `LocalObject<T>`
+help: the trait `FfiConverterArc<UniFfiTag>` is not implemented for `child::Foo`
+  --> tests/ui/proc_macro_arc.rs:18:5
+   |
+18 |     enum Foo {}
+   |     ^^^^^^^^
+help: the trait `FfiConverterArc<UT>` is implemented for `LocalObject<T>`
+  --> $WORKSPACE/uniffi_core/src/local_object.rs
+   |
+   | unsafe impl<UT, T: LocalObjectType<UT>> FfiConverterArc<UT> for LocalObject<T> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    = note: required for `Arc<child::Foo>` to implement `FfiConverter<UniFfiTag>`
    = note: this error originates in the attribute macro `uniffi::export` (in Nightly builds, run with -Z macro-backtrace for more info)
 
