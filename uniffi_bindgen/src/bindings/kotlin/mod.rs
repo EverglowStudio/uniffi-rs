@@ -5,12 +5,12 @@
 use crate::{
     bindings::GenerateOptions,
     interface::{apply_exclusions, rename},
-    BindgenLoader, Component, ComponentInterface, Result,
+    BindgenLoader, BindgenPaths, Component, ComponentInterface, Result,
 };
 use anyhow::{bail, Context};
 use camino::{Utf8Path, Utf8PathBuf};
 use fs_err as fs;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::process::Command;
 
 mod gen_kotlin;
@@ -18,12 +18,21 @@ use gen_kotlin::{generate_bindings, Config};
 #[cfg(feature = "bindgen-tests")]
 pub mod test;
 
-/// Generate Kotlin bindings
+/// Generate Kotlin bindings and return the emitted package name for each Rust crate.
+pub fn generate_kotlin_bindings(
+    options: GenerateOptions,
+    paths: BindgenPaths,
+    package_override: Option<(&str, &str)>,
+) -> Result<BTreeMap<String, String>> {
+    let loader = super::binding_loader(&options, paths)?;
+    generate(&loader, options, package_override)
+}
+
 pub fn generate(
     loader: &BindgenLoader,
     options: GenerateOptions,
     package_override: Option<(&str, &str)>,
-) -> Result<()> {
+) -> Result<BTreeMap<String, String>> {
     let metadata = loader.load_metadata(&options.source)?;
     if let Some(crate_filter) = &options.crate_filter {
         if !metadata.contains_key(crate_filter) {
@@ -70,6 +79,7 @@ pub fn generate(
         c.ci.derive_ffi_funcs()?;
     }
 
+    let mut packages = BTreeMap::new();
     for Component { ci, config, .. } in components {
         if let Some(crate_filter) = &options.crate_filter {
             if ci.crate_name() != crate_filter {
@@ -81,6 +91,7 @@ pub fn generate(
         fs::create_dir_all(&kt_file)?;
         kt_file.push(format!("{}.kt", ci.namespace()));
         fs::write(&kt_file, generate_bindings(&config, &ci)?)?;
+        packages.insert(ci.crate_name().to_owned(), config.package_name());
         if options.format {
             println!(
                 "Code generation complete, formatting with ktlint (use --no-format to disable)"
@@ -93,7 +104,7 @@ pub fn generate(
             }
         }
     }
-    Ok(())
+    Ok(packages)
 }
 
 fn full_bindings_path(config: &Config, out_dir: &Utf8Path) -> Utf8PathBuf {

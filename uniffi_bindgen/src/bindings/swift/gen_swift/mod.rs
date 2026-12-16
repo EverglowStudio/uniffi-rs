@@ -292,6 +292,12 @@ impl Config {
         }
     }
 
+    pub(super) fn use_shared_ffi_module(&mut self, module_name: &str) {
+        // Keep each component's own header and module map filenames.
+        self.ffi_module_filename = Some(self.ffi_module_filename());
+        self.ffi_module_name = Some(module_name.to_owned());
+    }
+
     /// The name of the `.modulemap` file for the lower-level C module with FFI declarations.
     pub fn modulemap_filename(&self) -> String {
         format!("{}.modulemap", self.ffi_module_filename())

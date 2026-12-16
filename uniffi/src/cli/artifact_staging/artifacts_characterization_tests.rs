@@ -764,7 +764,7 @@ fn native_artifact_bindings_use_the_selected_manifest() {
     let swift = || generate_apple_bindings(&args, source.clone(), out.clone());
     let kotlin = || generate_android_bindings(&args, "uni_core", source.clone(), out.clone());
     swift().unwrap();
-    kotlin().unwrap();
+    assert_eq!(kotlin().unwrap()["uni_core"], "selected.sample");
     assert!(out.join("Selected.swift").is_file());
     assert!(out.join("selected/sample/sample.kt").is_file());
 
@@ -773,19 +773,17 @@ fn native_artifact_bindings_use_the_selected_manifest() {
         "[bindings.lifecycle]\nclose_methods = { Resource = 'missing' }",
     )
     .unwrap();
-    for result in [swift(), kotlin()] {
-        let error = result.unwrap_err();
+    for error in [swift().unwrap_err(), kotlin().unwrap_err()] {
         assert!(
             format!("{error:#}").contains("Resource.missing"),
             "{error:#}"
         );
     }
+    std::fs::remove_file(config).unwrap();
+    assert_eq!(kotlin().unwrap()["uni_core"], "uniffi.sample");
 }
 
-#[test]
-fn android_package_override_preserves_other_crates_and_relative_config() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = Utf8Path::from_path(temp.path()).unwrap();
+fn native_component_fixture(root: &Utf8Path) -> BuildArgs {
     let write = |file: &str, text: &str| {
         let path = root.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -852,26 +850,76 @@ fn android_package_override_preserves_other_crates_and_relative_config() {
     args.config = Some(root.join("settings/global.toml"));
     args.no_format = true;
     args.metadata_no_deps = true;
-    let generate = |args: &BuildArgs, out: &str| {
-        generate_android_bindings(args, "uni_core", "src:uni_core".into(), root.join(out))
+    args
+}
+
+#[test]
+fn android_package_override_preserves_other_crates_and_relative_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let mut args = native_component_fixture(root);
+    let jni = root.join("jni");
+    std::fs::create_dir(&jni).unwrap();
+    let generate = |args: &BuildArgs, out: &str| -> Result<()> {
+        let kotlin = root.join(out);
+        let primary_crate = args.crate_name.as_deref().unwrap_or("uni_core");
+        let packages =
+            generate_android_bindings(args, primary_crate, "src:uni_core".into(), kotlin.clone())?;
+        create_android_aar(
+            &root.join(format!("{out}.aar")),
+            &root.join(format!("{out}-aar")),
+            &jni,
+            &kotlin,
+            primary_crate,
+            &packages,
+        )
+    };
+    let check = |out: &str, manifest_package: &str, keep: &[&str]| {
+        let staging = root.join(format!("{out}-aar"));
+        assert_eq!(
+            std::fs::read_to_string(staging.join("AndroidManifest.xml")).unwrap(),
+            android_manifest(manifest_package),
+        );
+        let rules = std::fs::read_to_string(staging.join("proguard.txt")).unwrap();
+        let expected = keep
+            .iter()
+            .map(|name| format!("-keep class {name}.** {{ *; }}\n"))
+            .collect::<String>();
+        assert_eq!(rules, expected);
     };
     generate(&args, "default").unwrap();
     assert!(root.join("default/configured/main/uni_core.kt").is_file());
+    check(
+        "default",
+        "configured.main",
+        &["configured.helpers", "configured.main"],
+    );
 
     args.android_package_name = Some("app.overridden".into());
     generate(&args, "all").unwrap();
     assert!(root.join("all/app/overridden/uni_core.kt").is_file());
     assert!(root.join("all/configured/helpers/helpers.kt").is_file());
+    check(
+        "all",
+        "app.overridden",
+        &["app.overridden", "configured.helpers"],
+    );
     args.crate_name = Some("helpers".into());
     generate(&args, "one").unwrap();
     assert!(root.join("one/app/overridden/helpers.kt").is_file());
     assert!(!root.join("one/configured/main/uni_core.kt").exists());
+    check("one", "app.overridden", &["app.overridden"]);
 
     args.crate_name = None;
-    write(
-        "settings/moved/uniffi.toml",
+    args.android_package_name = Some("configured.helpers".into());
+    generate(&args, "shared").unwrap();
+    check("shared", "configured.helpers", &["configured.helpers"]);
+
+    std::fs::write(
+        root.join("settings/moved/uniffi.toml"),
         "[bindings.lifecycle]\nclose_methods = { Resource = 'missing' }",
-    );
+    )
+    .unwrap();
     let error = generate(&args, "bad-lifecycle").unwrap_err();
     assert!(
         format!("{error:#}").contains("Resource.missing"),
@@ -906,11 +954,118 @@ fn android_package_override_rejects_invalid_path_components() {
 fn apple_helpers_derive_package_contract_names() {
     let meta = test_cargo_metadata(Utf8PathBuf::from("/repo/target"));
     assert_eq!(apple_package_product_name(&meta), "UniCoreApple");
-    assert_eq!(apple_binary_target_name(&meta), "uni_coreFFI");
     assert_eq!(
         upper_camel_case_identifier("hello-world_core"),
         "HelloWorldCore"
     );
+}
+
+#[test]
+fn xcframework_uses_the_generated_ffi_module_and_headers() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let mut args = native_component_fixture(root);
+    args.apple_xcframework_out = Some(root.join("uni_core.xcframework"));
+    let meta = test_cargo_metadata(root.join("target"));
+    let generate = |args: &BuildArgs, name: &str| {
+        let swift = root.join(name);
+        let (options, paths) = native_binding_options(
+            args,
+            TargetLanguage::Swift,
+            "src:uni_core".into(),
+            swift.clone(),
+        );
+        let bindings =
+            generate_swift_framework_bindings(options, paths, &meta.lib_target_name).unwrap();
+        let headers = swift.join("headers");
+        stage_swift_headers(&swift, &headers, &bindings).unwrap();
+        let framework = swift.join(format!("{}.framework", bindings.module_name));
+        copy_apple_framework_headers(&headers, &framework, &bindings).unwrap();
+        let map = std::fs::read_to_string(framework.join("Modules/module.modulemap")).unwrap();
+        let flat = std::fs::read_to_string(headers.join("module.modulemap")).unwrap();
+        assert_eq!(map, format!("framework {flat}"));
+        let names = ApplePackageNames {
+            product: apple_package_product_name(&meta),
+            binary_target: bindings.module_name,
+        };
+        let manifest = apple_package_manifest_source(&names, args).unwrap();
+        assert!(manifest.contains(&format!("dependencies: [\"{}\"]", names.binary_target)));
+        (framework, map)
+    };
+    let (framework, map) = generate(&args, "default");
+    assert!(map.contains("framework module uni_coreFFI"));
+    assert!(map.contains("header \"uni_coreFFI.h\""));
+    assert!(map.contains("header \"helpersFFI.h\""));
+    assert!(framework.join("Headers/helpersFFI.h").is_file());
+    assert!(std::fs::read_to_string(root.join("default/helpers.swift"))
+        .unwrap()
+        .contains("import uni_coreFFI"));
+
+    std::fs::write(
+        args.config.as_ref().unwrap(),
+        "[crates.uni_core.bindings.swift]\nmodule_name = 'Selected'\nffi_module_filename = 'Bridge'",
+    )
+    .unwrap();
+    let (framework, map) = generate(&args, "renamed");
+    assert!(framework.ends_with("SelectedFFI.framework"));
+    assert!(framework.join("Headers/Bridge.h").is_file());
+    assert!(map.contains("framework module SelectedFFI"));
+    assert!(map.contains("header \"Bridge.h\""));
+    assert!(map.contains("header \"helpersFFI.h\""));
+
+    std::fs::write(
+        args.config.as_ref().unwrap(),
+        r#"
+        [defaults.bindings.swift]
+        ffi_module_name = "Shared"
+        [crates.uni_core.bindings.swift]
+        module_name = "Selected"
+        ffi_module_filename = "Bridge"
+        [crates.helpers.bindings.swift]
+        ffi_module_filename = "Support"
+        link_frameworks = ["CoreBluetooth"]
+        "#,
+    )
+    .unwrap();
+    let (framework, map) = generate(&args, "shared");
+    assert!(framework.ends_with("Shared.framework"));
+    assert!(framework.join("Headers/Bridge.h").is_file());
+    assert!(framework.join("Headers/Support.h").is_file());
+    assert!(map.contains("header \"Bridge.h\""));
+    assert!(map.contains("header \"Support.h\""));
+    assert!(map.contains("link framework \"CoreBluetooth\""));
+    assert_eq!(map.matches("module Shared").count(), 1);
+    assert!(std::fs::read_to_string(root.join("shared/Selected.swift"))
+        .unwrap()
+        .contains("import Shared"));
+
+    args.crate_name = Some("helpers".into());
+    let (framework, map) = generate(&args, "one");
+    assert!(framework.join("Headers/Support.h").is_file());
+    assert!(!map.contains("Bridge.h"));
+    assert!(!framework.join("Headers/Bridge.h").exists());
+}
+
+#[test]
+fn xcframework_validates_the_ffi_module_even_with_a_separate_filename() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let mut args = native_component_fixture(root);
+    args.crate_name = Some("uni_core".into());
+    std::fs::write(
+        args.config.as_ref().unwrap(),
+        "[crates.uni_core.bindings.swift]\nffi_module_name = '../Outside'\nffi_module_filename = 'Bridge'",
+    )
+    .unwrap();
+    let (options, paths) = native_binding_options(
+        &args,
+        TargetLanguage::Swift,
+        "src:uni_core".into(),
+        root.join("out"),
+    );
+    let error = generate_swift_framework_bindings(options, paths, "uni_core").unwrap_err();
+    assert!(format!("{error:#}").contains("Swift output filename"));
+    assert!(!root.join("out/Bridge.h").exists());
 }
 
 #[test]

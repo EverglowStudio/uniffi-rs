@@ -34,10 +34,10 @@ use crate::{
     interface::{apply_exclusions, rename},
     BindgenLoader, BindgenPaths, Component, ComponentInterface, GlobalConfig,
 };
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
 use fs_err as fs;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::process::Command;
 
 mod gen_swift;
@@ -67,6 +67,20 @@ pub fn generate(
     loader: &BindgenLoader,
     options: GenerateOptions,
 ) -> Result<Vec<Component<Config>>> {
+    let mut components = load_components(loader, &options)?;
+    write_component_bindings(
+        &mut components,
+        options.crate_filter.as_deref(),
+        &options.out_dir,
+        options.format,
+    )?;
+    Ok(components)
+}
+
+fn load_components(
+    loader: &BindgenLoader,
+    options: &GenerateOptions,
+) -> Result<Vec<Component<Config>>> {
     let metadata = loader.load_metadata(&options.source)?;
     if let Some(crate_filter) = &options.crate_filter {
         if !metadata.contains_key(crate_filter) {
@@ -81,13 +95,81 @@ pub fn generate(
         c.ci.derive_ffi_funcs()?;
     }
 
-    write_component_bindings(
-        &mut components,
-        options.crate_filter.as_deref(),
-        &options.out_dir,
-        options.format,
-    )?;
     Ok(components)
+}
+
+/// The single C module imported by the Swift sources in an XCFramework package.
+#[derive(Debug)]
+pub struct SwiftFrameworkBindings {
+    /// FFI module name used by the framework binary and all generated Swift imports.
+    pub module_name: String,
+    /// Header filenames relative to the Swift output directory.
+    pub header_filenames: Vec<String>,
+    link_frameworks: Vec<String>,
+}
+
+impl SwiftFrameworkBindings {
+    /// Render the module map for a flat headers directory or a framework slice.
+    pub fn modulemap(&self, xcframework: bool) -> Result<String> {
+        generate_modulemap(
+            self.module_name.clone(),
+            self.header_filenames.clone(),
+            xcframework,
+            self.link_frameworks.clone(),
+        )
+    }
+}
+
+/// Generate Swift sources for a single framework containing all selected components.
+/// The crate filter, or otherwise the root crate, selects the shared FFI module name.
+pub fn generate_swift_framework_bindings(
+    options: GenerateOptions,
+    paths: BindgenPaths,
+    root_crate: &str,
+) -> Result<SwiftFrameworkBindings> {
+    let loader = super::binding_loader(&options, paths)?;
+    let mut components = load_components(&loader, &options)?;
+    if let Some(filter) = &options.crate_filter {
+        components.retain(|c| c.ci.crate_name() == filter);
+    }
+
+    let primary = options.crate_filter.as_deref().unwrap_or(root_crate);
+    let module_name = components
+        .iter()
+        .find(|c| c.ci.crate_name() == primary)
+        .or_else(|| {
+            // A wrapper library can expose only dependency components.
+            components.first().filter(|first| {
+                components
+                    .iter()
+                    .all(|c| c.config.ffi_module_name() == first.config.ffi_module_name())
+            })
+        })
+        .with_context(|| format!("Cannot determine the Swift FFI module for crate {primary}"))?
+        .config
+        .ffi_module_name();
+    // The module name also becomes the framework directory and binary name,
+    // even if the component uses an independent ffi_module_filename.
+    validate_output_filename(&module_name)?;
+    let mut headers = BTreeSet::new();
+    let mut frameworks = BTreeSet::new();
+    for component in &mut components {
+        let config = &mut component.config;
+        if !headers.insert(config.header_filename()) {
+            bail!(
+                "Duplicate Swift framework header {}",
+                config.header_filename()
+            );
+        }
+        frameworks.extend(config.link_frameworks());
+        config.use_shared_ffi_module(&module_name);
+    }
+    write_component_bindings(&mut components, None, &options.out_dir, options.format)?;
+    Ok(SwiftFrameworkBindings {
+        module_name,
+        header_filenames: headers.into_iter().collect(),
+        link_frameworks: frameworks.into_iter().collect(),
+    })
 }
 
 /// Write all Swift component bindings destined for a single generated source set.

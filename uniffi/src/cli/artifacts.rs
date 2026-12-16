@@ -13,14 +13,15 @@ use anyhow::{bail, Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
 use cargo_metadata::MetadataCommand;
 use clap::{Args, Subcommand, ValueEnum};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Seek, Write};
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::process::Command;
 use uniffi_bindgen::{
     bindings::{
-        generate_with_bindgen_paths, generate_with_kotlin_package_override, GenerateOptions,
-        TargetLanguage,
+        generate_kotlin_bindings, generate_swift_framework_bindings, generate_with_bindgen_paths,
+        GenerateOptions, SwiftFrameworkBindings, TargetLanguage,
     },
     BindgenPaths,
 };
@@ -620,8 +621,8 @@ impl ManagedLayout {
     fn emit_supporting_files(
         &self,
         targets: &ExpandedTargets,
-        meta: &CargoPackageMetadata,
         args: &BuildArgs,
+        apple_package: Option<&ApplePackageNames>,
     ) -> Result<()> {
         if targets.wasm {
             self.emit_web_entrypoint()?;
@@ -635,8 +636,8 @@ impl ManagedLayout {
         if targets.electron {
             self.emit_electron_entrypoint()?;
         }
-        if targets.apple && !args.apple_staticlib {
-            self.emit_apple_package(meta, args)?;
+        if let Some(names) = apple_package {
+            self.emit_apple_package(names, args)?;
         }
         self.emit_gitignore()?;
         Ok(())
@@ -727,13 +728,13 @@ node_modules/\n\
             .with_context(|| format!("writing managed .gitignore {gitignore}"))
     }
 
-    fn emit_apple_package(&self, meta: &CargoPackageMetadata, args: &BuildArgs) -> Result<()> {
+    fn emit_apple_package(&self, names: &ApplePackageNames, args: &BuildArgs) -> Result<()> {
         let package_root = self.artifact_root.join("apple");
         std::fs::create_dir_all(&package_root)
             .with_context(|| format!("creating Apple artifact root {package_root}"))?;
 
-        let package_name = apple_package_product_name(meta);
-        let source_dir = package_root.join("Sources").join(&package_name);
+        let package_name = &names.product;
+        let source_dir = package_root.join("Sources").join(package_name);
         std::fs::create_dir_all(&source_dir)
             .with_context(|| format!("creating Apple package source dir {source_dir}"))?;
         let support_file = source_dir.join(format!("{package_name}.swift"));
@@ -753,7 +754,7 @@ node_modules/\n\
             copy_swift_sources(&generated_swift_root, &source_dir)?;
         }
         let package_swift = package_root.join("Package.swift");
-        std::fs::write(&package_swift, apple_package_manifest_source(meta, args)?)
+        std::fs::write(&package_swift, apple_package_manifest_source(names, args)?)
             .with_context(|| format!("writing Apple package manifest {package_swift}"))?;
         Ok(())
     }
@@ -1583,7 +1584,7 @@ fn build_private_target_set(
     targets: &ExpandedTargets,
     package: Option<&GeneratedPackage>,
     wasm_locked: bool,
-) -> Result<()> {
+) -> Result<Option<ApplePackageNames>> {
     #[cfg(feature = "cli-ohos")]
     let hsp_first = targets.harmony && args.ohos_package_kind == super::ohos::PackageKind::Hsp;
     #[cfg(feature = "cli-ohos")]
@@ -1595,9 +1596,11 @@ fn build_private_target_set(
             .commit_private()
             .context("publishing private managed Harmony HSP outputs")?;
     }
-    if targets.apple {
-        build_apple(args).context("building private managed Apple target")?;
-    }
+    let apple_package = if targets.apple {
+        build_apple(args).context("building private managed Apple target")?
+    } else {
+        None
+    };
     if targets.android {
         build_android(args).context("building private managed Android target")?;
     }
@@ -1638,7 +1641,7 @@ fn build_private_target_set(
         build_ohos_prepared(args.to_ohos_args()?, package)
             .context("building private managed Harmony target")?;
     }
-    Ok(())
+    Ok(apple_package)
 }
 
 fn build_managed_package(
@@ -1672,13 +1675,13 @@ fn build_managed_package(
     } else {
         None
     };
-    build_private_target_set(&private_args, &targets, package.as_ref(), plan.is_some())?;
+    let apple_package =
+        build_private_target_set(&private_args, &targets, package.as_ref(), plan.is_some())?;
     if let Some((plan, package)) = plan {
         plan.verify(&private_args, package)?;
     }
-    let meta = cargo_package_metadata(&public_args.manifest_path)?;
     private_layout
-        .emit_supporting_files(&targets, &meta, &private_args)
+        .emit_supporting_files(&targets, &private_args, apple_package.as_ref())
         .context("emitting managed package entrypoints and support files")?;
     let build_root = stage.root().join("target");
     match std::fs::symlink_metadata(&build_root) {
@@ -1920,9 +1923,10 @@ fn build_android(args: &BuildArgs) -> Result<()> {
     let kotlin_bindings_dir = out_dir.join("kotlin");
     std::fs::create_dir_all(&kotlin_bindings_dir)
         .with_context(|| format!("creating Kotlin output dir {kotlin_bindings_dir}"))?;
-    generate_android_bindings(
+    let primary_crate = args.crate_name.as_deref().unwrap_or(&meta.lib_target_name);
+    let packages = generate_android_bindings(
         args,
-        &meta.lib_target_name,
+        primary_crate,
         generation_source,
         kotlin_bindings_dir.clone(),
     )?;
@@ -1932,16 +1936,13 @@ fn build_android(args: &BuildArgs) -> Result<()> {
     }
 
     if let Some(aar_out) = &args.android_aar_out {
-        let package_name = args
-            .android_package_name
-            .clone()
-            .unwrap_or_else(|| format!("uniffi.{}", meta.lib_target_name));
         create_android_aar(
             aar_out,
             &out_dir.join("android/aar-root"),
             &jni_libs_out,
             &kotlin_bindings_dir,
-            &package_name,
+            primary_crate,
+            &packages,
         )?;
     }
 
@@ -1987,17 +1988,16 @@ fn native_binding_options(
 
 fn generate_android_bindings(
     args: &BuildArgs,
-    lib_target_name: &str,
+    primary_crate: &str,
     source: Utf8PathBuf,
     out_dir: Utf8PathBuf,
-) -> Result<()> {
+) -> Result<BTreeMap<String, String>> {
     let (options, paths) = native_binding_options(args, TargetLanguage::Kotlin, source, out_dir);
-    let crate_name = args.crate_name.as_deref().unwrap_or(lib_target_name);
     let package = args
         .android_package_name
         .as_deref()
-        .map(|name| (crate_name, name));
-    generate_with_kotlin_package_override(options, paths, package)
+        .map(|name| (primary_crate, name));
+    generate_kotlin_bindings(options, paths, package)
 }
 
 fn generate_apple_bindings(
@@ -2009,7 +2009,13 @@ fn generate_apple_bindings(
     generate_with_bindgen_paths(options, paths)
 }
 
-fn build_apple(args: &BuildArgs) -> Result<()> {
+#[derive(Debug)]
+struct ApplePackageNames {
+    product: String,
+    binary_target: String,
+}
+
+fn build_apple(args: &BuildArgs) -> Result<Option<ApplePackageNames>> {
     if args.apple_staticlib {
         let mut cargo = cargo_build_command(
             &args.cargo_bin,
@@ -2033,7 +2039,8 @@ fn build_apple(args: &BuildArgs) -> Result<()> {
         let staged = output.join(name);
         std::fs::copy(&archive, &staged)?;
         // Extract metadata from the actual archive that the consumer links.
-        return generate_apple_bindings(args, staged, output);
+        generate_apple_bindings(args, staged, output)?;
+        return Ok(None);
     }
     let xcframework_out = args
         .apple_xcframework_out
@@ -2045,7 +2052,6 @@ fn build_apple(args: &BuildArgs) -> Result<()> {
     }
     let meta = cargo_package_metadata(&args.manifest_path)?;
     let profile = if args.release { "release" } else { "debug" };
-    let framework_name = apple_binary_target_name(&meta);
 
     let mut host_build = Command::new(&args.cargo_bin);
     host_build
@@ -2094,10 +2100,16 @@ fn build_apple(args: &BuildArgs) -> Result<()> {
 
     let out_dir = args.out_dir()?;
     let swift_bindings_dir = out_dir.join("swift");
-    generate_apple_bindings(args, generation_source, swift_bindings_dir.clone())?;
+    let (options, paths) = native_binding_options(
+        args,
+        TargetLanguage::Swift,
+        generation_source,
+        swift_bindings_dir.clone(),
+    );
+    let bindings = generate_swift_framework_bindings(options, paths, &meta.lib_target_name)?;
 
     let headers_dir = out_dir.join("apple/headers");
-    stage_swift_headers(&swift_bindings_dir, &headers_dir)?;
+    stage_swift_headers(&swift_bindings_dir, &headers_dir, &bindings)?;
 
     if let Some(swift_out) = &args.apple_swift_out {
         copy_swift_sources(&swift_bindings_dir, swift_out)?;
@@ -2135,7 +2147,7 @@ fn build_apple(args: &BuildArgs) -> Result<()> {
                 profile,
                 &headers_dir,
                 &framework_build_root,
-                &framework_name,
+                &bindings,
                 metallibs_required,
             )
         })
@@ -2168,7 +2180,10 @@ fn build_apple(args: &BuildArgs) -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(Some(ApplePackageNames {
+        product: apple_package_product_name(&meta),
+        binary_target: bindings.module_name,
+    }))
 }
 
 fn stage_apple_framework_slice(
@@ -2177,9 +2192,10 @@ fn stage_apple_framework_slice(
     profile: &str,
     headers_dir: &Utf8Path,
     framework_build_root: &Utf8Path,
-    framework_name: &str,
+    bindings: &SwiftFrameworkBindings,
     metallibs_required: bool,
 ) -> Result<Utf8PathBuf> {
+    let framework_name = &bindings.module_name;
     let slice = apple_slice_name(target)?;
     let framework_dir = framework_build_root
         .join(slice)
@@ -2211,7 +2227,7 @@ fn stage_apple_framework_slice(
             format!("copying Apple metallib {metallib_src} into framework slice {metallib_dest}")
         })?;
     }
-    copy_apple_framework_headers(headers_dir, &framework_dir, framework_name)?;
+    copy_apple_framework_headers(headers_dir, &framework_dir, bindings)?;
     write_apple_framework_info_plist(target, framework_name, &info_plist)?;
 
     Ok(framework_dir)
@@ -2588,7 +2604,7 @@ fn create_apple_framework_layout(
 fn copy_apple_framework_headers(
     headers_dir: &Utf8Path,
     framework_dir: &Utf8Path,
-    framework_name: &str,
+    bindings: &SwiftFrameworkBindings,
 ) -> Result<()> {
     let (dest_headers_dir, dest_modules_dir) = if framework_dir.join("Versions/A").exists() {
         (
@@ -2603,33 +2619,12 @@ fn copy_apple_framework_headers(
     std::fs::create_dir_all(&dest_modules_dir)
         .with_context(|| format!("creating framework modules dir {dest_modules_dir}"))?;
 
-    for entry in std::fs::read_dir(headers_dir)
-        .with_context(|| format!("reading staged Apple headers dir {headers_dir}"))?
-    {
-        let entry = entry?;
-        let path = Utf8PathBuf::from_path_buf(entry.path())
-            .map_err(|p| anyhow::anyhow!("Apple header path is not utf8: {}", p.display()))?;
-        let Some(name) = path.file_name() else {
-            continue;
-        };
-        if name == "module.modulemap" {
-            continue;
-        }
-        let destination = dest_headers_dir.join(name);
-        std::fs::copy(&path, &destination).with_context(|| {
-            format!("copying Apple framework support file {path} into {destination}")
-        })?;
-    }
-    let modulemap = format!(
-        "framework module {framework_name} {{\n    umbrella header \"{framework_name}.h\"\n    export *\n    use \"Darwin\"\n    use \"_Builtin_stdbool\"\n    use \"_Builtin_stdint\"\n}}\n"
-    );
-    std::fs::write(dest_modules_dir.join("module.modulemap"), modulemap).with_context(|| {
-        format!(
-            "writing Apple framework modulemap for {} at {}",
-            framework_name,
-            dest_modules_dir.join("module.modulemap")
-        )
-    })?;
+    copy_swift_headers(headers_dir, &dest_headers_dir, bindings)?;
+    std::fs::write(
+        dest_modules_dir.join("module.modulemap"),
+        bindings.modulemap(true)?,
+    )
+    .with_context(|| format!("writing Apple framework modulemap in {dest_modules_dir}"))?;
     Ok(())
 }
 
@@ -2807,7 +2802,24 @@ fn command_stdout(binary: &str, args: &[&str], tool_name: &str) -> Result<String
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn stage_swift_headers(swift_bindings_dir: &Utf8Path, headers_dir: &Utf8Path) -> Result<()> {
+fn copy_swift_headers(
+    source: &Utf8Path,
+    destination: &Utf8Path,
+    bindings: &SwiftFrameworkBindings,
+) -> Result<()> {
+    for name in &bindings.header_filenames {
+        std::fs::copy(source.join(name), destination.join(name)).with_context(|| {
+            format!("copying Swift FFI header {name} from {source} to {destination}")
+        })?;
+    }
+    Ok(())
+}
+
+fn stage_swift_headers(
+    swift_bindings_dir: &Utf8Path,
+    headers_dir: &Utf8Path,
+    bindings: &SwiftFrameworkBindings,
+) -> Result<()> {
     if headers_dir.exists() {
         bail!(
             "fresh Apple header staging path unexpectedly exists without its creation-time witness: {headers_dir}"
@@ -2816,29 +2828,12 @@ fn stage_swift_headers(swift_bindings_dir: &Utf8Path, headers_dir: &Utf8Path) ->
     std::fs::create_dir_all(headers_dir)
         .with_context(|| format!("creating headers dir {headers_dir}"))?;
 
-    let mut modulemap = String::new();
-    for entry in std::fs::read_dir(swift_bindings_dir)
-        .with_context(|| format!("reading Swift bindings dir {swift_bindings_dir}"))?
-    {
-        let entry = entry?;
-        let path = Utf8PathBuf::from_path_buf(entry.path())
-            .map_err(|p| anyhow::anyhow!("Swift output path is not utf8: {}", p.display()))?;
-        let Some(name) = path.file_name() else {
-            continue;
-        };
-        if name.ends_with("FFI.h") {
-            std::fs::copy(&path, headers_dir.join(name))
-                .with_context(|| format!("copying Swift FFI header {path}"))?;
-        } else if name.ends_with("FFI.modulemap") {
-            modulemap.push_str(&std::fs::read_to_string(&path)?);
-            modulemap.push('\n');
-        }
-    }
-    if modulemap.is_empty() {
-        bail!("no Swift FFI modulemap found in {swift_bindings_dir}");
-    }
-    std::fs::write(headers_dir.join("module.modulemap"), modulemap)
-        .with_context(|| format!("writing module.modulemap in {headers_dir}"))?;
+    copy_swift_headers(swift_bindings_dir, headers_dir, bindings)?;
+    std::fs::write(
+        headers_dir.join("module.modulemap"),
+        bindings.modulemap(false)?,
+    )
+    .with_context(|| format!("writing module.modulemap in {headers_dir}"))?;
     Ok(())
 }
 
@@ -2866,18 +2861,14 @@ fn apple_package_product_name(meta: &CargoPackageMetadata) -> String {
     format!("{}Apple", upper_camel_case_identifier(&meta.package_name))
 }
 
-fn apple_binary_target_name(meta: &CargoPackageMetadata) -> String {
-    format!("{}FFI", meta.lib_target_name)
-}
-
-fn apple_package_manifest_source(meta: &CargoPackageMetadata, args: &BuildArgs) -> Result<String> {
-    let package_name = apple_package_product_name(meta);
-    let binary_target = apple_binary_target_name(meta);
+fn apple_package_manifest_source(names: &ApplePackageNames, args: &BuildArgs) -> Result<String> {
+    let package_name = &names.product;
+    let binary_target = &names.binary_target;
     let xcframework_name = args
         .apple_xcframework_out
         .as_ref()
         .and_then(|path| path.file_name())
-        .unwrap_or("uni_core.xcframework");
+        .context("missing Apple XCFramework filename")?;
     let platforms = apple_package_platform_lines(args);
 
     Ok(format!(
@@ -3253,8 +3244,21 @@ fn create_android_aar(
     staging_dir: &Utf8Path,
     jni_libs_dir: &Utf8Path,
     kotlin_dir: &Utf8Path,
-    package_name: &str,
+    primary_crate: &str,
+    packages: &BTreeMap<String, String>,
 ) -> Result<()> {
+    let package_names = packages.values().collect::<BTreeSet<_>>();
+    let package_name = packages
+        .get(primary_crate)
+        .or_else(|| {
+            package_names
+                .first()
+                .copied()
+                .filter(|_| package_names.len() == 1)
+        })
+        .with_context(|| {
+            format!("Cannot determine the Android package for crate {primary_crate}")
+        })?;
     if super::artifact_staging::path_entry_exists(staging_dir)? {
         bail!(
             "fresh Android AAR staging path unexpectedly exists without its creation-time witness: {staging_dir}"
@@ -3271,11 +3275,12 @@ fn create_android_aar(
     .with_context(|| format!("writing AndroidManifest.xml in {staging_dir}"))?;
     std::fs::write(staging_dir.join("R.txt"), "")
         .with_context(|| format!("writing R.txt in {staging_dir}"))?;
-    std::fs::write(
-        staging_dir.join("proguard.txt"),
-        format!("-keep class {}.** {{ *; }}\n", package_name),
-    )
-    .with_context(|| format!("writing proguard.txt in {staging_dir}"))?;
+    let rules = package_names
+        .into_iter()
+        .map(|name| format!("-keep class {name}.** {{ *; }}\n"))
+        .collect::<String>();
+    std::fs::write(staging_dir.join("proguard.txt"), rules)
+        .with_context(|| format!("writing proguard.txt in {staging_dir}"))?;
 
     if let Some(parent) = aar_out.parent() {
         std::fs::create_dir_all(parent)

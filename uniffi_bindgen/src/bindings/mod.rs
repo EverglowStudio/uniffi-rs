@@ -17,7 +17,11 @@ mod kotlin;
 pub mod python;
 mod ruby;
 mod swift;
-pub use swift::{generate_swift_bindings, SwiftBindingsOptions};
+pub use kotlin::generate_kotlin_bindings;
+pub use swift::{
+    generate_swift_bindings, generate_swift_framework_bindings, SwiftBindingsOptions,
+    SwiftFrameworkBindings,
+};
 
 #[cfg(feature = "bindgen-tests")]
 pub use self::{
@@ -53,13 +57,7 @@ pub fn generate_with_bindgen_paths(options: GenerateOptions, paths: BindgenPaths
     generate_with_kotlin_package_override(options, paths, None)
 }
 
-/// Generate bindings with an optional Kotlin package override for one Rust crate.
-/// The override takes precedence over the crate and global configuration.
-pub fn generate_with_kotlin_package_override(
-    options: GenerateOptions,
-    mut paths: BindgenPaths,
-    kotlin_package: Option<(&str, &str)>,
-) -> Result<()> {
+fn binding_loader(options: &GenerateOptions, mut paths: BindgenPaths) -> Result<BindgenLoader> {
     let global_config = if let Some(path) = &options.config_override {
         let (config, crate_roots_layer) = GlobalConfig::from_file(path)?;
         if let Some(layer) = crate_roots_layer {
@@ -80,7 +78,17 @@ pub fn generate_with_kotlin_package_override(
 
     fs::create_dir_all(&options.out_dir)?;
 
-    let loader = BindgenLoader::new(paths, global_config).with_target(options.target.clone());
+    Ok(BindgenLoader::new(paths, global_config).with_target(options.target.clone()))
+}
+
+/// Generate bindings with an optional Kotlin package override for one Rust crate.
+/// The override takes precedence over the crate and global configuration.
+pub fn generate_with_kotlin_package_override(
+    options: GenerateOptions,
+    paths: BindgenPaths,
+    kotlin_package: Option<(&str, &str)>,
+) -> Result<()> {
+    let loader = binding_loader(&options, paths)?;
     for language in options.languages.iter() {
         match language {
             TargetLanguage::Swift => {
