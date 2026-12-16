@@ -17,7 +17,13 @@ use std::io::{Seek, Write};
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::process::Command;
-use uniffi_bindgen::bindings::{generate, GenerateOptions, TargetLanguage};
+use uniffi_bindgen::{
+    bindings::{
+        generate_with_bindgen_paths, generate_with_kotlin_package_override, GenerateOptions,
+        TargetLanguage,
+    },
+    BindgenPaths,
+};
 use uniffi_bindgen_javascript::{package::GeneratedPackage, FlavorTarget, HostCrateOptions};
 
 use super::artifact_staging::*;
@@ -369,7 +375,7 @@ pub(crate) struct BuildArgs {
     #[clap(long = "android-kotlin-out")]
     android_kotlin_out: Option<Utf8PathBuf>,
 
-    /// Kotlin package name override.
+    /// Kotlin package for the crate selected by --crate or the root library.
     #[clap(long = "android-package-name")]
     android_package_name: Option<String>,
 
@@ -1914,20 +1920,12 @@ fn build_android(args: &BuildArgs) -> Result<()> {
     let kotlin_bindings_dir = out_dir.join("kotlin");
     std::fs::create_dir_all(&kotlin_bindings_dir)
         .with_context(|| format!("creating Kotlin output dir {kotlin_bindings_dir}"))?;
-    let kotlin_config = android_kotlin_config(args)?;
-    generate(GenerateOptions {
-        languages: vec![TargetLanguage::Kotlin],
-        out_dir: kotlin_bindings_dir.clone(),
-        source: generation_source,
-        config_override: kotlin_config.or_else(|| args.config.clone()),
-        crate_filter: args.crate_name.clone(),
-        metadata_no_deps: args.metadata_no_deps,
-        format: !args.no_format,
-        features: args.cargo_features.clone(),
-        all_features: false,
-        no_default_features: false,
-        target: None,
-    })?;
+    generate_android_bindings(
+        args,
+        &meta.lib_target_name,
+        generation_source,
+        kotlin_bindings_dir.clone(),
+    )?;
 
     if let Some(kotlin_out) = &args.android_kotlin_out {
         copy_dir_contents(&kotlin_bindings_dir, kotlin_out)?;
@@ -1965,24 +1963,50 @@ fn preflight_android_toolchain(args: &BuildArgs) -> Result<()> {
     Ok(())
 }
 
+fn native_binding_options(
+    args: &BuildArgs,
+    language: TargetLanguage,
+    source: Utf8PathBuf,
+    out_dir: Utf8PathBuf,
+) -> (GenerateOptions, BindgenPaths) {
+    (
+        GenerateOptions {
+            languages: vec![language],
+            out_dir,
+            source,
+            config_override: args.config.clone(),
+            crate_filter: args.crate_name.clone(),
+            metadata_no_deps: args.metadata_no_deps,
+            format: !args.no_format,
+            features: args.cargo_features.clone(),
+            ..GenerateOptions::default()
+        },
+        BindgenPaths::default().with_cargo_manifest_path(Some(args.manifest_path.clone())),
+    )
+}
+
+fn generate_android_bindings(
+    args: &BuildArgs,
+    lib_target_name: &str,
+    source: Utf8PathBuf,
+    out_dir: Utf8PathBuf,
+) -> Result<()> {
+    let (options, paths) = native_binding_options(args, TargetLanguage::Kotlin, source, out_dir);
+    let crate_name = args.crate_name.as_deref().unwrap_or(lib_target_name);
+    let package = args
+        .android_package_name
+        .as_deref()
+        .map(|name| (crate_name, name));
+    generate_with_kotlin_package_override(options, paths, package)
+}
+
 fn generate_apple_bindings(
     args: &BuildArgs,
     source: Utf8PathBuf,
     out_dir: Utf8PathBuf,
 ) -> Result<()> {
-    generate(GenerateOptions {
-        languages: vec![TargetLanguage::Swift],
-        out_dir,
-        source,
-        config_override: args.config.clone(),
-        crate_filter: args.crate_name.clone(),
-        metadata_no_deps: args.metadata_no_deps,
-        format: !args.no_format,
-        features: args.cargo_features.clone(),
-        all_features: false,
-        no_default_features: false,
-        target: None,
-    })
+    let (options, paths) = native_binding_options(args, TargetLanguage::Swift, source, out_dir);
+    generate_with_bindgen_paths(options, paths)
 }
 
 fn build_apple(args: &BuildArgs) -> Result<()> {
@@ -3198,22 +3222,6 @@ fn android_sharedlib_path(meta: &CargoPackageMetadata, target: &str, profile: &s
         .join(target)
         .join(profile)
         .join(format!("lib{}.so", meta.lib_target_name))
-}
-
-fn android_kotlin_config(args: &BuildArgs) -> Result<Option<Utf8PathBuf>> {
-    let Some(package_name) = &args.android_package_name else {
-        return Ok(None);
-    };
-    let dir = args.out_dir()?.join("android");
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("creating Android generated config dir {dir}"))?;
-    let path = dir.join("uniffi-kotlin.toml");
-    std::fs::write(
-        &path,
-        format!("[bindings.kotlin]\npackage_name = \"{package_name}\"\n"),
-    )
-    .with_context(|| format!("writing Kotlin config override {path}"))?;
-    Ok(Some(path))
 }
 
 fn copy_dir_contents(from: &Utf8Path, to: &Utf8Path) -> Result<()> {

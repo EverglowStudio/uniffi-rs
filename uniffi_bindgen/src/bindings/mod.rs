@@ -49,9 +49,16 @@ pub fn generate(options: GenerateOptions) -> Result<()> {
 }
 
 /// Generate bindings with custom bindgen paths.
-pub fn generate_with_bindgen_paths(
+pub fn generate_with_bindgen_paths(options: GenerateOptions, paths: BindgenPaths) -> Result<()> {
+    generate_with_kotlin_package_override(options, paths, None)
+}
+
+/// Generate bindings with an optional Kotlin package override for one Rust crate.
+/// The override takes precedence over the crate and global configuration.
+pub fn generate_with_kotlin_package_override(
     options: GenerateOptions,
     mut paths: BindgenPaths,
+    kotlin_package: Option<(&str, &str)>,
 ) -> Result<()> {
     let global_config = if let Some(path) = &options.config_override {
         let (config, crate_roots_layer) = GlobalConfig::from_file(path)?;
@@ -80,7 +87,7 @@ pub fn generate_with_bindgen_paths(
                 swift::generate(&loader, options.clone())?;
             }
             TargetLanguage::Kotlin => {
-                kotlin::generate(&loader, options.clone())?;
+                kotlin::generate(&loader, options.clone(), kotlin_package)?;
             }
             TargetLanguage::Python => {
                 python::generate(&loader, options.clone())?;

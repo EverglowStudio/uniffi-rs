@@ -118,7 +118,7 @@ fn write_test_manifest(package_dir: &Utf8Path) -> Utf8PathBuf {
     let manifest = package_dir.join("Cargo.toml");
     std::fs::write(
         &manifest,
-        "[package]\nname = \"uni-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nname = \"uni_core\"\n",
+        "[workspace]\n[package]\nname = \"uni-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nname = \"uni_core\"\n",
     )
     .unwrap();
     manifest
@@ -731,6 +731,175 @@ fn managed_android_only_skips_javascript_preparation_before_native_failure() {
         b"old generation\n"
     );
     assert_no_staging_residue(parent, "android-package");
+}
+
+#[test]
+fn native_artifact_bindings_use_the_selected_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let mut args = empty_build_args();
+    args.manifest_path = write_test_manifest(root);
+    args.no_format = true;
+    args.metadata_no_deps = true;
+    let source = root.join("src/core.udl");
+    std::fs::write(
+        &source,
+        "namespace sample {};\ninterface Resource { [Async] void finish(); };",
+    )
+    .unwrap();
+    let config = root.join("uniffi.toml");
+    std::fs::write(
+        &config,
+        r#"
+        [bindings.swift]
+        module_name = "Selected"
+        [bindings.kotlin]
+        package_name = "selected.sample"
+        [bindings.lifecycle]
+        close_methods = { Resource = "finish" }
+        "#,
+    )
+    .unwrap();
+    let out = root.join("generated");
+    let swift = || generate_apple_bindings(&args, source.clone(), out.clone());
+    let kotlin = || generate_android_bindings(&args, "uni_core", source.clone(), out.clone());
+    swift().unwrap();
+    kotlin().unwrap();
+    assert!(out.join("Selected.swift").is_file());
+    assert!(out.join("selected/sample/sample.kt").is_file());
+
+    std::fs::write(
+        &config,
+        "[bindings.lifecycle]\nclose_methods = { Resource = 'missing' }",
+    )
+    .unwrap();
+    for result in [swift(), kotlin()] {
+        let error = result.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Resource.missing"),
+            "{error:#}"
+        );
+    }
+}
+
+#[test]
+fn android_package_override_preserves_other_crates_and_relative_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let write = |file: &str, text: &str| {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    // Source parsing needs Cargo package metadata but does not build the crates.
+    write(
+        "uniffi/Cargo.toml",
+        "[package]\nname = 'uniffi'\nversion = '0.1.0'",
+    );
+    write("uniffi/src/lib.rs", "");
+    write(
+        "Cargo.toml",
+        r#"
+        [workspace]
+        [package]
+        name = "primary"
+        version = "0.1.0"
+        edition = "2021"
+        [lib]
+        name = "uni_core"
+        [dependencies]
+        uniffi = { path = "uniffi" }
+        helpers = { path = "helpers" }
+        "#,
+    );
+    write(
+        "src/lib.rs",
+        r#"
+        uniffi::setup_scaffolding!();
+        #[derive(uniffi::Object)]
+        pub struct Resource;
+        #[uniffi::export]
+        impl Resource {
+            pub async fn finish(&self) {}
+        }
+        "#,
+    );
+    write(
+        "helpers/Cargo.toml",
+        "[package]\nname = 'helpers'\nversion = '0.1.0'\n[dependencies]\nuniffi = { path = '../uniffi' }",
+    );
+    write(
+        "helpers/src/lib.rs",
+        "uniffi::setup_scaffolding!();\n#[uniffi::export]\npub fn count() -> u32 { 42 }",
+    );
+    write(
+        "settings/global.toml",
+        r#"
+        [crate-roots]
+        uni_core = "moved"
+        [crates.uni_core.bindings.kotlin]
+        package_name = "configured.main"
+        [crates.helpers.bindings.kotlin]
+        package_name = "configured.helpers"
+        "#,
+    );
+    write(
+        "settings/moved/uniffi.toml",
+        "[bindings.lifecycle]\nclose_methods = { Resource = 'finish' }",
+    );
+    let mut args = empty_build_args();
+    args.manifest_path = root.join("Cargo.toml");
+    args.config = Some(root.join("settings/global.toml"));
+    args.no_format = true;
+    args.metadata_no_deps = true;
+    let generate = |args: &BuildArgs, out: &str| {
+        generate_android_bindings(args, "uni_core", "src:uni_core".into(), root.join(out))
+    };
+    generate(&args, "default").unwrap();
+    assert!(root.join("default/configured/main/uni_core.kt").is_file());
+
+    args.android_package_name = Some("app.overridden".into());
+    generate(&args, "all").unwrap();
+    assert!(root.join("all/app/overridden/uni_core.kt").is_file());
+    assert!(root.join("all/configured/helpers/helpers.kt").is_file());
+    args.crate_name = Some("helpers".into());
+    generate(&args, "one").unwrap();
+    assert!(root.join("one/app/overridden/helpers.kt").is_file());
+    assert!(!root.join("one/configured/main/uni_core.kt").exists());
+
+    args.crate_name = None;
+    write(
+        "settings/moved/uniffi.toml",
+        "[bindings.lifecycle]\nclose_methods = { Resource = 'missing' }",
+    );
+    let error = generate(&args, "bad-lifecycle").unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Resource.missing"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn android_package_override_rejects_invalid_path_components() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let mut args = empty_build_args();
+    args.manifest_path = write_test_manifest(root);
+    args.metadata_no_deps = true;
+    args.no_format = true;
+    let source = root.join("src/sample.udl");
+    std::fs::write(&source, "namespace sample { u32 count(); };").unwrap();
+    let outside = root.join("outside");
+    for name in [outside.as_str(), "a..b", "a/b", "a\\b", "a\"b", "a\nb"] {
+        args.android_package_name = Some(name.into());
+        let error = generate_android_bindings(&args, "uni_core", source.clone(), root.join("out"))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Invalid Kotlin package name"),
+            "{error:#}"
+        );
+    }
+    assert!(!outside.exists());
 }
 
 #[test]

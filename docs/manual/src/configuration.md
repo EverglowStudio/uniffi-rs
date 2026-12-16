@@ -13,6 +13,32 @@ We support:
 In all cases, you should see the documentation for the builtin bindings
 ([Kotlin](./kotlin/configuration.md), [Python](./python/configuration.md), [Swift](./swift/configuration.md), [Ruby](./ruby/configuration.md)), or external bindings docs.
 
+## Selecting a Cargo workspace
+
+With the default `cargo-metadata` feature, `uniffi-bindgen generate` uses Cargo
+to find each crate and its `uniffi.toml`. Cargo normally searches from the
+current directory. When generating bindings for a different workspace, pass
+its manifest explicitly. In this macOS example, the child workspace at
+`core/` builds a `cdylib` named `search_demo`. Both commands run in the parent
+directory and share an explicit output path.
+
+```sh
+cargo build --manifest-path core/Cargo.toml --target-dir target
+uniffi-bindgen generate --manifest-path core/Cargo.toml \
+  --language swift --language kotlin --out-dir generated target/debug/libsearch_demo.dylib
+```
+
+The manifest applies to every language in the command. JavaScript generation
+requires the core package's `Cargo.toml` to generate its host crates. Relative
+source, `--config` and `--out-dir` paths still start in the current directory.
+Explicit `[crate-roots]` entries in the global config take precedence.
+
+`artifacts build` uses its required `--manifest-path` for both the Cargo build
+and binding generation, including Apple and Android artifacts.
+For Android, `--android-package-name` overrides only the Kotlin package of the
+crate selected by `--crate`, or the root library if omitted. Other settings
+from `--config` and `uniffi.toml` still apply, including dependency packages.
+
 # Global configuration
 
 For projects with multiple UniFFI crates, a global config file lets you set shared defaults and

@@ -7,7 +7,7 @@ use crate::{
     interface::{apply_exclusions, rename},
     BindgenLoader, Component, ComponentInterface, Result,
 };
-use anyhow::bail;
+use anyhow::{bail, Context};
 use camino::{Utf8Path, Utf8PathBuf};
 use fs_err as fs;
 use std::collections::HashMap;
@@ -19,7 +19,11 @@ use gen_kotlin::{generate_bindings, Config};
 pub mod test;
 
 /// Generate Kotlin bindings
-pub fn generate(loader: &BindgenLoader, options: GenerateOptions) -> Result<()> {
+pub fn generate(
+    loader: &BindgenLoader,
+    options: GenerateOptions,
+    package_override: Option<(&str, &str)>,
+) -> Result<()> {
     let metadata = loader.load_metadata(&options.source)?;
     if let Some(crate_filter) = &options.crate_filter {
         if !metadata.contains_key(crate_filter) {
@@ -31,6 +35,21 @@ pub fn generate(loader: &BindgenLoader, options: GenerateOptions) -> Result<()> 
     let cdylib = loader.library_name(&options.source).map(|l| l.to_string());
     let mut components =
         loader.load_components(cis, |ci, toml| parse_config(ci, toml, cdylib.clone()))?;
+    if let Some((crate_name, package_name)) = package_override {
+        if !package_name.split('.').all(|part| {
+            let mut chars = part.chars();
+            chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+                && chars.all(|c| c.is_alphanumeric() || c == '_')
+        }) {
+            bail!("Invalid Kotlin package name {package_name:?}");
+        }
+        let component = components
+            .iter_mut()
+            .find(|c| c.ci.crate_name() == crate_name)
+            .with_context(|| format!("No UniFFI metadata found for crate {crate_name}"))?;
+        // Resolve imports in other components against the final package name.
+        component.config.package_name = Some(package_name.to_owned());
+    }
     apply_renames(&mut components);
 
     // Check for primary constructors after `apply_renames` is called, so that we honor exclusions.

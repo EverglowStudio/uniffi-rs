@@ -10,8 +10,8 @@ use camino::Utf8PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::fmt;
 use uniffi_bindgen::{
-    bindings::{generate, python, GenerateOptions, TargetLanguage},
-    BindgenLoader, GlobalConfig,
+    bindings::{generate_with_bindgen_paths, python, GenerateOptions, TargetLanguage},
+    BindgenLoader, BindgenPaths, GlobalConfig,
 };
 #[cfg(feature = "cli-javascript")]
 use uniffi_bindgen_javascript::{FlavorTarget, GenerateJsOptions, HostCrateOptions};
@@ -144,10 +144,10 @@ enum Commands {
         /// * `src:[crate-name]` to generate from Rust sources
         source: Utf8PathBuf,
 
-        /// Downstream core crate `Cargo.toml` used to derive host-crate
-        /// metadata (package name, path dependency target). Required for
-        /// JavaScript generation.
-        #[cfg(feature = "cli-javascript")]
+        /// Cargo.toml for locating crates and their uniffi.toml files.
+        /// Defaults to Cargo's search from the current directory.
+        /// JavaScript generation requires the core crate's manifest.
+        #[cfg(feature = "cargo-metadata")]
         #[clap(long = "manifest-path")]
         manifest_path: Option<Utf8PathBuf>,
 
@@ -277,7 +277,7 @@ pub fn run_main() -> anyhow::Result<()> {
             no_default_features,
             all_features,
             target,
-            #[cfg(feature = "cli-javascript")]
+            #[cfg(feature = "cargo-metadata")]
             manifest_path,
             #[cfg(feature = "cli-javascript")]
             host_crates_dir,
@@ -291,35 +291,22 @@ pub fn run_main() -> anyhow::Result<()> {
             let out_dir =
                 out_dir.expect("--out-dir is required when generating {language} bindings");
 
-            #[cfg(not(feature = "cli-javascript"))]
-            {
-                generate(GenerateOptions {
-                    languages: language.into_iter().map(TargetLanguage::from).collect(),
-                    out_dir: out_dir.clone(),
-                    source: source.clone(),
-                    config_override: config.clone(),
-                    crate_filter: crate_name.clone(),
-                    metadata_no_deps,
-                    format: !no_format,
-                    features: features.clone(),
-                    all_features,
-                    no_default_features,
-                    target: target.clone(),
-                })?;
-            }
+            #[cfg(feature = "cargo-metadata")]
+            let new_paths =
+                || BindgenPaths::default().with_cargo_manifest_path(manifest_path.clone());
+            #[cfg(not(feature = "cargo-metadata"))]
+            let new_paths = BindgenPaths::default;
 
+            // JavaScript has a separate generator and flavor options.
             #[cfg(feature = "cli-javascript")]
-            {
-                // Split Javascript off: it is emitted by a standalone crate
-                // with its own option shape (flavors + electron consumption
-                // form).
-                let (js_langs, other_langs): (Vec<_>, Vec<_>) = language
-                    .into_iter()
-                    .partition(|l| matches!(l, TargetLanguageArg::Javascript));
+            let (js_langs, language): (Vec<_>, Vec<_>) = language
+                .into_iter()
+                .partition(|l| matches!(l, TargetLanguageArg::Javascript));
 
-                if !other_langs.is_empty() {
-                    generate(GenerateOptions {
-                        languages: other_langs.into_iter().map(TargetLanguage::from).collect(),
+            if !language.is_empty() {
+                generate_with_bindgen_paths(
+                    GenerateOptions {
+                        languages: language.into_iter().map(TargetLanguage::from).collect(),
                         out_dir: out_dir.clone(),
                         source: source.clone(),
                         config_override: config.clone(),
@@ -329,13 +316,14 @@ pub fn run_main() -> anyhow::Result<()> {
                         features: features.clone(),
                         all_features,
                         no_default_features,
-                        target: target.clone(),
-                    })?;
-                }
+                        target,
+                    },
+                    new_paths(),
+                )?;
+            }
 
-                if js_langs.is_empty() {
-                    return Ok(());
-                }
+            #[cfg(feature = "cli-javascript")]
+            if !js_langs.is_empty() {
                 if js_flavor.is_empty() {
                     #[cfg(feature = "cli-ohos")]
                     anyhow::bail!(
@@ -348,10 +336,10 @@ pub fn run_main() -> anyhow::Result<()> {
                          (pick one or more of: wasm, napi, electron)"
                     );
                 }
-                let manifest = manifest_path.clone().ok_or_else(|| {
+                let mut paths = new_paths();
+                let manifest = manifest_path.ok_or_else(|| {
                     anyhow::anyhow!("--language javascript requires --manifest-path <Cargo.toml>")
                 })?;
-                let mut paths = uniffi_bindgen::BindgenPaths::default();
                 let global_config = if let Some(cfg) = &config {
                     let (global_config, crate_roots_layer) = GlobalConfig::from_file(cfg)?;
                     if let Some(layer) = crate_roots_layer {
@@ -361,7 +349,6 @@ pub fn run_main() -> anyhow::Result<()> {
                 } else {
                     GlobalConfig::default()
                 };
-                #[cfg(feature = "cargo-metadata")]
                 paths.add_cargo_metadata_layer(uniffi_bindgen::CargoMetadataOptions {
                     no_deps: metadata_no_deps,
                     all_features,
@@ -391,10 +378,6 @@ pub fn run_main() -> anyhow::Result<()> {
                     },
                 )?;
             }
-            #[cfg(feature = "cli-javascript")]
-            // The cfg block above owns the return path only for the JS build;
-            // keep the outer match arm fallible without an early process exit.
-            let _ = ();
         }
         #[cfg(feature = "cli-javascript")]
         Commands::Javascript(args) => {
@@ -417,7 +400,7 @@ pub fn run_main() -> anyhow::Result<()> {
         }
         Commands::Pipeline(args) => {
             #[allow(unused_mut)]
-            let mut paths = uniffi_bindgen::BindgenPaths::default();
+            let mut paths = BindgenPaths::default();
             #[cfg(feature = "cargo-metadata")]
             paths.add_cargo_metadata_layer(uniffi_bindgen::CargoMetadataOptions {
                 no_deps: args.metadata_no_deps,

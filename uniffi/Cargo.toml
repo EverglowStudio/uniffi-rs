@@ -40,6 +40,7 @@ windows-sys = { version = "0.59", features = [ "Win32_Foundation", "Win32_Securi
 
 [dev-dependencies]
 rust-runtime.workspace = true
+tempfile = "3"
 tokio = { version = "1", features = ["rt"] }
 trybuild = "1"
 

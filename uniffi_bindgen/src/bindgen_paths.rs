@@ -16,15 +16,28 @@ use crate::Result;
 #[derive(Default)]
 pub struct BindgenPaths {
     layers: Vec<Box<dyn BindgenPathsLayer>>,
+    #[cfg(feature = "cargo-metadata")]
+    cargo_manifest_path: Option<Utf8PathBuf>,
 }
 
 impl BindgenPaths {
+    #[cfg(feature = "cargo-metadata")]
+    /// Select the manifest for subsequent Cargo metadata queries. With `None`,
+    /// Cargo searches from the current directory.
+    pub fn with_cargo_manifest_path(mut self, manifest_path: Option<Utf8PathBuf>) -> Self {
+        self.cargo_manifest_path = manifest_path;
+        self
+    }
+
     #[cfg(feature = "cargo-metadata")]
     /// Add a layer that finds paths using `cargo metadata`
     ///
     /// Requires the `cargo-metadata` feature.
     pub fn add_cargo_metadata_layer(&mut self, options: CargoMetadataOptions) -> Result<()> {
         let mut cmd = cargo_metadata::MetadataCommand::new();
+        if let Some(path) = &self.cargo_manifest_path {
+            cmd.manifest_path(path.as_std_path());
+        }
         if options.no_deps {
             cmd.no_deps();
         }
