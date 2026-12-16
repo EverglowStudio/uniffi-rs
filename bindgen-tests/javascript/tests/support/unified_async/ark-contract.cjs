@@ -51,6 +51,17 @@ exports.run = async (ark, platform) => {
   });
   await test('object-and-rust-trait-stream-methods', async () => {
     const service = api.StreamService.new();
+    const a = id(), b = id();
+    const left = service.values(a), right = service.values(b);
+    assert.equal(api.snapshot(a).polls, 0); assert.equal(api.snapshot(b).polls, 0);
+    assert.equal((await left.next()).value, 7); assert.equal((await right.next()).value, 7);
+    await left.cancel();
+    assert.equal(api.snapshot(a).dropped, 1); assert.equal(api.snapshot(b).dropped, 0);
+    const item = await right.next();
+    assert.equal(item.kind, 'item'); assert.equal(item.value, null);
+    assert.equal((await right.next()).value, 9);
+    await right.cancel();
+    assert.equal(api.snapshot(b).dropped, 1);
     for (const method of ['values', 'valuesLater', 'valuesFuture']) assert.deepEqual(await collect(service[method](id())), [7, null, 9]);
     releaseReference(service); const provider = api.RustStreamProvider.new();
     for (const [method, result] of [['syncValues', [11,12]], ['asyncValues', [13,14]], ['boxedValues', [15,16]], ['staticValues', [17]]]) assert.deepEqual(await collect(provider[method]()), result);

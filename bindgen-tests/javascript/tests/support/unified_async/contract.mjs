@@ -501,6 +501,16 @@ export async function runContract(target, realm) {
   });
   await test('s03-object-stream-and-rust-trait-methods', async () => {
     const service = api.StreamService.new();
+    const a = nextId(), b = nextId();
+    const left = service.values(a), right = service.values(b);
+    assert(counts(a).polls === 0 && counts(b).polls === 0, 'both streams wait for demand');
+    assert((await left.next()).value === 7 && (await right.next()).value === 7, 'two independent reads');
+    await left.cancel();
+    assert(counts(a).dropped === 1 && counts(b).dropped === 0, 'closing one cursor leaves its sibling open');
+    const item = await right.next();
+    assert(!item.done && item.value === null && (await right.next()).value === 9, 'sibling keeps its own position');
+    await right.cancel();
+    assert(counts(b).dropped === 1, 'second cursor released');
     for (const method of ['values', 'valuesLater', 'valuesFuture']) {
       assert(JSON.stringify(await collect(service[method](nextId()))) === '[7,null,9]', `object ${method} resource slots`);
     }
