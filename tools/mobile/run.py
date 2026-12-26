@@ -37,6 +37,20 @@ def check(report):
     return lines
 
 
+def swift_link_flags(value):
+    # Keep rustc's link order, including repeated libraries. Only accept
+    # native libraries and Apple framework names, never arbitrary driver flags.
+    flags = value.split()
+    words = iter(flags)
+    for word in words:
+        if word == "-framework":
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", next(words, "")):
+                raise ValueError("Expected an Apple framework name")
+        elif not re.fullmatch(r"-l[A-Za-z0-9_][A-Za-z0-9_+.-]*", word):
+            raise ValueError("Unexpected native-static-libs option")
+    return flags
+
+
 def ios(args, root, bundle):
     sim = ("xcrun", "simctl")
     device = str(uuid.UUID(args.device)).upper()
@@ -48,7 +62,8 @@ def ios(args, root, bundle):
     command("xcrun", "--sdk", "iphonesimulator", "swiftc", "-parse-as-library", "-swift-version", "6",
             "-strict-concurrency=complete", "-sdk", sdk, "-target", "arm64-apple-ios17.0-simulator",
             "-Xcc", f"-fmodule-map-file={module}", *sorted(args.bindings.rglob("*.swift")),
-            HERE / "ExampleApp.swift", args.example, args.library, "-o", app / "Example", timeout=300)
+            HERE / "ExampleApp.swift", args.example, args.library, *swift_link_flags(args.native_static_libs),
+            "-o", app / "Example", timeout=300)
     (app / "Info.plist").write_bytes(plistlib.dumps(dict(
         CFBundleIdentifier=bundle, CFBundleExecutable="Example", CFBundleName="Example",
         CFBundlePackageType="APPL", CFBundleShortVersionString="1.0", CFBundleVersion="1",
@@ -142,6 +157,8 @@ def main():
         target = platforms.add_parser(platform)
         target.set_defaults(suffixes=suffixes)
         target.add_argument("--device", required=True)
+        if platform == "ios":
+            target.add_argument("--native-static-libs", default="", help="rustc native-static-libs output")
         files = ["library", "example"] if platform == "harmony" else ["library", "example", "bindings"]
         for name in files:
             target.add_argument("--" + name, type=lambda value: Path(value).resolve(strict=True), required=True)

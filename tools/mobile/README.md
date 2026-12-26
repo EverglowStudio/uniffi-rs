@@ -54,6 +54,10 @@ file, and the path to the matching `uniffi-bindgen` executable. Android requires
 `ANDROID_NDK_HOME` (tested with r27c) and the `aarch64-linux-android` Rust
 target. For iOS install the `aarch64-apple-ios-sim` target. The build selects
 `cdylib` for Android and `staticlib` for iOS without changing `Cargo.toml`.
+For iOS, the build forwards the selected archive's `--print=native-static-libs`
+report to Swift in link order. When running a prebuilt archive directly, pass
+the corresponding list as `--native-static-libs="-framework CoreMedia -lc++"`
+using the actual framework and library flags for that archive.
 
 ```sh
 python3 tools/mobile/build.py android --device "$EMULATOR_SERIAL" \

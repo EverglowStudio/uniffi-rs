@@ -37,20 +37,40 @@ def build(args):
         env.setdefault("IPHONEOS_DEPLOYMENT_TARGET", "17.0")
     target = "aarch64-linux-android" if android else "aarch64-apple-ios-sim"
     command = ["cargo", "rustc", "--locked", "--lib", "--manifest-path", args.manifest_path,
-               "--target", target, "--message-format=json-render-diagnostics"]
+               "--target", target, "--message-format=json"]
     if args.features:
         command += ["--features", args.features]
     if args.no_default_features:
         command += ["--no-default-features"]
     command += ["--crate-type", "cdylib" if android else "staticlib"]
-    output = subprocess.check_output(command, text=True, env=env)
-    files = [Path(f) for line in output.splitlines() if line.startswith("{")
-             for m in [json.loads(line)] if m.get("reason") == "compiler-artifact"
-             and Path(m["manifest_path"]).resolve() == args.manifest_path
-             for f in m["filenames"] if f.endswith(".so" if android else ".a")]
+    if not android:
+        command += ["--", "--print=native-static-libs"]
+    result = subprocess.run(command, stdout=subprocess.PIPE, text=True, env=env)
+    files, link = [], []
+    for line in result.stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        event = json.loads(line)
+        reason = event.get("reason")
+        if reason == "compiler-message":
+            diagnostic = event["message"]
+            if diagnostic["level"] != "note" and diagnostic.get("rendered"):
+                sys.stderr.write(diagnostic["rendered"])
+        if reason not in ("compiler-message", "compiler-artifact") or (
+                Path(event["manifest_path"]).resolve() != args.manifest_path):
+            continue
+        if reason == "compiler-artifact":
+            files.extend(Path(f) for f in event["filenames"] if f.endswith(".so" if android else ".a"))
+        elif not android and diagnostic["level"] == "note":
+            prefix = "native-static-libs: "
+            if diagnostic["message"].startswith(prefix):
+                link.append("--native-static-libs=" + diagnostic["message"][len(prefix):])
+    result.check_returncode()
     if len(files) != 1 or not files[0].is_file():
         raise RuntimeError(f"Expected one mobile library for {args.manifest_path}, found {files}")
-    return files[0]
+    if not android and len(link) != 1:
+        raise RuntimeError(f"Expected one native-static-libs report for {args.manifest_path}")
+    return files[0], link
 
 
 def main():
@@ -62,14 +82,14 @@ def main():
     parser.add_argument("--features", help="Comma-separated Cargo features for this library")
     parser.add_argument("--no-default-features", action="store_true")
     args = parser.parse_args()
-    library = build(args)
+    library, link = build(args)
     lang = "kotlin" if args.platform == "android" else "swift"
     with tempfile.TemporaryDirectory() as bindings:
         subprocess.run([args.generator, "generate", "-l", lang, "--metadata-no-deps", "--no-format",
                         "--out-dir", bindings, library], cwd=args.manifest_path.parent, check=True)
         subprocess.run([sys.executable, "-B", Path(__file__).with_name("run.py"), args.platform,
                         "--device", args.device, "--bindings", bindings, "--library", library,
-                        "--example", args.example], check=True)
+                        "--example", args.example, *link], check=True)
 
 
 if __name__ == "__main__":
