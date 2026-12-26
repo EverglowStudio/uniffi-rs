@@ -4406,7 +4406,7 @@ fn render_operation_helpers_for(
             };
             let carrier =
                 napi_carrier_type_for(&value_binding, package.rust.named_types(), flavor)?;
-            let core = syn_type(&binding.rust_type, flavor.prefix())?;
+            let core = core_type_for_binding(package, &value_binding)?;
             let expression = lower_expr(&value_binding, quote!(value), flavor)?;
             let name =
                 ident_for_helper(operation.operation_id.index(), &index.to_string(), "lower");
@@ -8776,6 +8776,41 @@ namespace callback_errors {
                 harmony_helpers.contains(&format!("fn __uniffi_lower_{}_0", operation_id.index()))
             );
         }
+    }
+
+    #[test]
+    fn native_object_sequence_argument_preserves_shared_handles() {
+        let (mut package, operation, object_id) = fixture();
+        let path = package
+            .rust
+            .named_type(object_id)
+            .unwrap()
+            .rust_path
+            .clone();
+        let arguments = &mut package
+            .rust
+            .engines
+            .get_mut(&EngineKind::Napi)
+            .unwrap()
+            .operations[0]
+            .arguments;
+        arguments.push(RustArgumentBinding {
+            public_name: "counters".into(),
+            rust_name: "counters".into(),
+            rust_type: RustType::Sequence(Box::new(RustType::Path(path))),
+            carrier: RustCarrier::LocalAdapter,
+            ownership: Ownership::Owned,
+            conversion: ConversionRecipe::Sequence(Box::new(ConversionRecipe::Object(object_id))),
+        });
+        let helpers = render_operation_helpers_for(&package, NativeFlavor::Node, EngineKind::Napi)
+            .expect("object sequence argument should render");
+        let helper = generated_helper_body(&helpers, operation.operation_id.index());
+        let signature = helper.split_once('{').unwrap().0;
+        let object = object_core_type(&package, object_id).unwrap();
+        assert!(
+            signature.contains(&quote!(Vec<#object>).to_string()),
+            "{signature}"
+        );
     }
 
     #[test]
