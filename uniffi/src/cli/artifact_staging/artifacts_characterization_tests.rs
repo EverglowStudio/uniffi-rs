@@ -1078,6 +1078,42 @@ fn computes_apple_cdylib_path() {
 }
 
 #[test]
+fn tvos_device_and_simulator_are_separate_from_ios() {
+    let mut args = empty_build_args();
+    assert!(!apple_package_platform_lines(&args).contains(".tvOS("));
+    for (target, slice, sdk, platform) in [
+        ("aarch64-apple-tvos", "tvos-arm64", "appletvos", "AppleTVOS"),
+        (
+            "aarch64-apple-tvos-sim",
+            "tvos-arm64-simulator",
+            "appletvsimulator",
+            "AppleTVSimulator",
+        ),
+    ] {
+        assert_eq!(apple_slice_name(target).unwrap(), slice);
+        assert_eq!(apple_sdk_name(target).unwrap(), sdk);
+        assert_eq!(apple_supported_platform_name(target).unwrap(), platform);
+        let mut cargo = Command::new("cargo");
+        add_apple_deployment_env(&mut cargo, target);
+        let deployment = apple_min_os(target).unwrap();
+        assert!(cargo.get_envs().any(|(name, value)| {
+            name == "TVOS_DEPLOYMENT_TARGET" && value == Some(std::ffi::OsStr::new(&deployment))
+        }));
+        args.apple_target.push(target.to_owned());
+    }
+    let platforms = apple_package_platform_lines(&args);
+    assert_eq!(platforms.matches(".tvOS(").count(), 1);
+    assert!(platforms.contains(&format!(".tvOS(\"{}\")", tvos_deployment_target())));
+    assert!(!platforms.contains(".iOS("));
+    args.apple_target.push("aarch64-apple-ios-sim".into());
+    args.apple_target.push("aarch64-apple-ios-macabi".into());
+    let platforms = apple_package_platform_lines(&args);
+    for platform in [".tvOS(", ".iOS(", ".macCatalyst("] {
+        assert_eq!(platforms.matches(platform).count(), 1);
+    }
+}
+
+#[test]
 fn catalyst_has_distinct_slice_and_native_sdk() {
     let target = "aarch64-apple-ios-macabi";
     assert_eq!(apple_slice_name(target).unwrap(), "ios-arm64-maccatalyst");

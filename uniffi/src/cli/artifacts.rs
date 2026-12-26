@@ -2445,7 +2445,9 @@ fn apple_targets(args: &BuildArgs) -> Vec<String> {
 }
 
 fn add_apple_deployment_env(command: &mut Command, target: &str) {
-    if target.contains("apple-ios-sim") {
+    if matches!(target, "aarch64-apple-tvos" | "aarch64-apple-tvos-sim") {
+        command.env("TVOS_DEPLOYMENT_TARGET", tvos_deployment_target());
+    } else if target.contains("apple-ios-sim") {
         let value = std::env::var("IPHONESIMULATOR_DEPLOYMENT_TARGET")
             .or_else(|_| std::env::var("IPHONEOS_DEPLOYMENT_TARGET"))
             .unwrap_or_else(|_| "16.0".to_string());
@@ -2457,11 +2459,17 @@ fn add_apple_deployment_env(command: &mut Command, target: &str) {
     }
 }
 
+fn tvos_deployment_target() -> String {
+    std::env::var("TVOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| "16.0".to_string())
+}
+
 fn apple_slice_name(target: &str) -> Result<&'static str> {
     match target {
         "aarch64-apple-darwin" => Ok("macos-arm64"),
         "aarch64-apple-ios" => Ok("ios-arm64"),
         "aarch64-apple-ios-sim" => Ok("ios-arm64-simulator"),
+        "aarch64-apple-tvos" => Ok("tvos-arm64"),
+        "aarch64-apple-tvos-sim" => Ok("tvos-arm64-simulator"),
         "aarch64-apple-ios-macabi" => Ok("ios-arm64-maccatalyst"),
         _ => bail!("unsupported Apple target `{target}`"),
     }
@@ -2472,6 +2480,8 @@ fn apple_sdk_name(target: &str) -> Result<&'static str> {
         "aarch64-apple-darwin" | "aarch64-apple-ios-macabi" => Ok("macosx"),
         "aarch64-apple-ios" => Ok("iphoneos"),
         "aarch64-apple-ios-sim" => Ok("iphonesimulator"),
+        "aarch64-apple-tvos" => Ok("appletvos"),
+        "aarch64-apple-tvos-sim" => Ok("appletvsimulator"),
         _ => bail!("unsupported Apple target `{target}`"),
     }
 }
@@ -2485,6 +2495,8 @@ fn apple_supported_platform_name(target: &str) -> Result<&'static str> {
         "aarch64-apple-darwin" | "aarch64-apple-ios-macabi" => Ok("MacOSX"),
         "aarch64-apple-ios" => Ok("iPhoneOS"),
         "aarch64-apple-ios-sim" => Ok("iPhoneSimulator"),
+        "aarch64-apple-tvos" => Ok("AppleTVOS"),
+        "aarch64-apple-tvos-sim" => Ok("AppleTVSimulator"),
         _ => bail!("unsupported Apple target `{target}`"),
     }
 }
@@ -2494,6 +2506,7 @@ fn apple_min_os(target: &str) -> Result<String> {
         "aarch64-apple-darwin" | "aarch64-apple-ios-macabi" => {
             std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "15.0".to_string())
         }
+        "aarch64-apple-tvos" | "aarch64-apple-tvos-sim" => tvos_deployment_target(),
         "aarch64-apple-ios" | "aarch64-apple-ios-sim" => {
             std::env::var("IPHONEOS_DEPLOYMENT_TARGET")
                 .or_else(|_| std::env::var("IPHONESIMULATOR_DEPLOYMENT_TARGET"))
@@ -2679,15 +2692,27 @@ fn write_apple_framework_info_plist(
         command_stdout("sw_vers", &["-buildVersion"], "sw_vers").context("reading host build")?;
     let xcode_numeric = apple_xcode_numeric_version(&xcode_marketing)?;
     let extra_keys = match target {
-        "aarch64-apple-darwin" | "aarch64-apple-ios-macabi" => format!(
-            "  <key>LSMinimumSystemVersion</key>\n  <string>{min_os}</string>\n"
-        ),
-        "aarch64-apple-ios" => format!(
-            "  <key>MinimumOSVersion</key>\n  <string>{min_os}</string>\n  <key>UIDeviceFamily</key>\n  <array>\n    <integer>1</integer>\n    <integer>2</integer>\n  </array>\n  <key>UIRequiredDeviceCapabilities</key>\n  <array>\n    <string>arm64</string>\n  </array>\n"
-        ),
-        "aarch64-apple-ios-sim" => format!(
-            "  <key>MinimumOSVersion</key>\n  <string>{min_os}</string>\n  <key>UIDeviceFamily</key>\n  <array>\n    <integer>1</integer>\n    <integer>2</integer>\n  </array>\n"
-        ),
+        "aarch64-apple-darwin" | "aarch64-apple-ios-macabi" => {
+            format!("  <key>LSMinimumSystemVersion</key>\n  <string>{min_os}</string>\n")
+        }
+        "aarch64-apple-ios"
+        | "aarch64-apple-ios-sim"
+        | "aarch64-apple-tvos"
+        | "aarch64-apple-tvos-sim" => {
+            let family = if target.contains("apple-tvos") {
+                "    <integer>3</integer>"
+            } else {
+                "    <integer>1</integer>\n    <integer>2</integer>"
+            };
+            let capabilities = if target.ends_with("-sim") {
+                ""
+            } else {
+                "  <key>UIRequiredDeviceCapabilities</key>\n  <array>\n    <string>arm64</string>\n  </array>\n"
+            };
+            format!(
+                "  <key>MinimumOSVersion</key>\n  <string>{min_os}</string>\n  <key>UIDeviceFamily</key>\n  <array>\n{family}\n  </array>\n{capabilities}"
+            )
+        }
         _ => bail!("unsupported Apple target `{target}`"),
     };
     let bundle_id = format!(
@@ -2915,6 +2940,15 @@ fn apple_package_platform_lines(args: &BuildArgs) -> String {
             .or_else(|_| std::env::var("IPHONESIMULATOR_DEPLOYMENT_TARGET"))
             .unwrap_or_else(|_| "16.0".to_string());
         lines.push(format!("        .iOS(\"{deployment}\"),"));
+    }
+    if targets.iter().any(|target| {
+        matches!(
+            target.as_str(),
+            "aarch64-apple-tvos" | "aarch64-apple-tvos-sim"
+        )
+    }) {
+        let deployment = tvos_deployment_target();
+        lines.push(format!("        .tvOS(\"{deployment}\"),"));
     }
     if targets
         .iter()
