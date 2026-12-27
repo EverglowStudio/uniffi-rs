@@ -153,6 +153,14 @@ where
 type BusinessFuture<F> = Run<F>;
 #[cfg(not(feature = "async-runtime"))]
 type BusinessFuture<F> = Pin<Box<F>>;
+#[cfg(feature = "async-runtime")]
+type WrappedContext = CallContext;
+#[cfg(not(feature = "async-runtime"))]
+type WrappedContext = ();
+#[cfg(feature = "async-runtime")]
+type WrappedDropCleanup = Option<Pin<Box<dyn UniffiCompatibleFuture<()>>>>;
+#[cfg(not(feature = "async-runtime"))]
+type WrappedDropCleanup = ();
 
 pin_project_lite::pin_project! {
     struct WrappedFuture<F, T, UT>
@@ -161,6 +169,8 @@ pin_project_lite::pin_project! {
     {
         #[pin]
         future: Option<BusinessFuture<F>>,
+        context: WrappedContext,
+        drop_cleanup: WrappedDropCleanup,
         result: Option<RustCallResult<Result<T, LiftArgsError>>>,
         tag: PhantomData<fn() -> UT>,
     }
@@ -213,6 +223,16 @@ where
     type Output = ();
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let mut this = self.project();
+        #[cfg(feature = "async-runtime")]
+        if let Some(cleanup) = this.drop_cleanup.as_mut() {
+            return match cleanup.as_mut().poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(()) => {
+                    *this.drop_cleanup = None;
+                    Poll::Ready(())
+                }
+            };
+        }
         if this.result.is_some() {
             return Poll::Ready(());
         }
@@ -238,12 +258,37 @@ where
         match polled {
             Ok(Poll::Pending) => Poll::Pending,
             result => {
+                #[cfg(feature = "async-runtime")]
+                let had_error = result.is_err();
                 *this.result = Some(match result {
                     Ok(Poll::Ready(value)) => Ok(value),
                     Err(status) => Err(status),
                     Ok(Poll::Pending) => unreachable!(),
                 });
-                this.future.set(None);
+                // Destroying the business future / Run (including unreturned Ok(value)
+                // destructors after a cleanup panic) must never unwind across extern "C".
+                if let Err(drop_status) = try_rust_call(panic::AssertUnwindSafe(|| {
+                    this.future.set(None);
+                    Ok(())
+                })) {
+                    if matches!(this.result.as_ref(), Some(Err(_))) {
+                        ManuallyDrop::into_inner(drop_status.error_buf).destroy();
+                    } else {
+                        *this.result = Some(Err(drop_status));
+                    }
+                }
+                #[cfg(feature = "async-runtime")]
+                if had_error {
+                    let context = this.context.clone();
+                    let mut cleanup: Pin<Box<dyn UniffiCompatibleFuture<()>>> =
+                        Box::pin(async move {
+                            let _ = context.wait_cleanup().await;
+                        });
+                    if cleanup.as_mut().poll(cx).is_pending() {
+                        *this.drop_cleanup = Some(cleanup);
+                        return Poll::Pending;
+                    }
+                }
                 Poll::Ready(())
             }
         }
@@ -271,8 +316,14 @@ where
         // transferred it to the host. Late cancellation cannot replace it.
         let mut this = self.project();
         if this.result.is_none() {
-            this.future.set(None);
-            *this.result = Some(Err(RustCallStatus::cancelled()));
+            let status = match try_rust_call(panic::AssertUnwindSafe(|| {
+                this.future.set(None);
+                Ok(())
+            })) {
+                Ok(()) => RustCallStatus::cancelled(),
+                Err(drop_status) => drop_status,
+            };
+            *this.result = Some(Err(status));
         }
     }
 }
@@ -332,8 +383,16 @@ where
             future: Mutex::new(Some(wrap(WrappedFuture {
                 #[cfg(feature = "async-runtime")]
                 future: Some(context.run(future)),
+                #[cfg(feature = "async-runtime")]
+                context: context.clone(),
+                #[cfg(feature = "async-runtime")]
+                drop_cleanup: None,
                 #[cfg(not(feature = "async-runtime"))]
                 future: Some(Box::pin(future)),
+                #[cfg(not(feature = "async-runtime"))]
+                context: (),
+                #[cfg(not(feature = "async-runtime"))]
+                drop_cleanup: (),
                 result: None,
                 tag: PhantomData::<fn() -> UT>,
             }))),

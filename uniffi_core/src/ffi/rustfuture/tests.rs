@@ -1122,4 +1122,80 @@ mod lifecycle {
             drop(run);
         }
     }
+
+    #[test]
+    fn poll_catches_unreturned_result_drop_panic_and_drains_new_cleanup() {
+        struct DropRegistersAndPanics {
+            gate: Option<futures::channel::oneshot::Receiver<()>>,
+            registered: Arc<AtomicUsize>,
+            cleaned: Arc<AtomicUsize>,
+        }
+        impl Drop for DropRegistersAndPanics {
+            fn drop(&mut self) {
+                let gate = self.gate.take().unwrap();
+                let cleaned = self.cleaned.clone();
+                if let Some(ctx) = current_context() {
+                    if ctx
+                        .defer_cleanup(async move {
+                            let _ = gate.await;
+                            cleaned.fetch_add(1, Ordering::SeqCst);
+                        })
+                        .is_ok()
+                    {
+                        self.registered.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                panic!("unreturned result drop panicked after cleanup panic");
+            }
+        }
+        unsafe impl LowerReturn<crate::UniFfiTag> for DropRegistersAndPanics {
+            type ReturnType = u32;
+            fn lower_return(_value: Self) -> Result<u32, crate::RustCallError> {
+                panic!("result must not be lowered after cleanup panic")
+            }
+        }
+
+        let (release, gate) = futures::channel::oneshot::channel();
+        let registered = Arc::new(AtomicUsize::new(0));
+        let registered_in = registered.clone();
+        let cleaned = Arc::new(AtomicUsize::new(0));
+        let cleaned_in = cleaned.clone();
+        let future = Arc::new(RustFuture::<u32>::new(
+            async move {
+                current_context()
+                    .unwrap()
+                    .defer_cleanup(async {
+                        panic!("initial cleanup panic");
+                    })
+                    .unwrap();
+                Ok(DropRegistersAndPanics {
+                    gate: Some(gate),
+                    registered: registered_in,
+                    cleaned: cleaned_in,
+                })
+            },
+            crate::UniFfiTag,
+        ));
+        // Poll must NOT panic even though both initial cleanup and DropRegistersAndPanics::drop panic.
+        let mut slot = observe(&future);
+        if registered.load(Ordering::SeqCst) == 1 {
+            // Reopened context (new rust-runtime): stays Pending (never Ready) until nested cleanup finishes.
+            while slot.get() == Some(&RustFuturePoll::Wake) {
+                slot = observe(&future);
+            }
+            assert_eq!(slot.get(), None);
+            assert_eq!(cleaned.load(Ordering::SeqCst), 0);
+            release.send(()).unwrap();
+            assert_eq!(slot.get(), Some(&RustFuturePoll::Wake));
+            assert_eq!(observe(&future).get(), Some(&RustFuturePoll::Ready));
+            assert_eq!(cleaned.load(Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(slot.get(), Some(&RustFuturePoll::Ready));
+            let _ = release.send(());
+        }
+        let mut status = RustCallStatus::default();
+        let _ = future.complete(&mut status);
+        assert_eq!(status.code, RustCallStatusCode::UnexpectedError);
+        ManuallyDrop::into_inner(status.error_buf).destroy();
+    }
 }
