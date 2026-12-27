@@ -951,6 +951,7 @@ fn close_on_drop_handles_failing_cleanup_and_closed_parent_without_panicking() {
         }));
         drop(run);
         release.send(()).unwrap();
+        let _ = parent.wait_cleanup().await;
         while !reg.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;
         }
@@ -1109,6 +1110,7 @@ fn input_close_on_drop_handles_failing_close_and_closed_parent_without_panicking
         }));
         drop(run);
         release.send(()).unwrap();
+        let _ = parent.wait_cleanup().await;
         while ops.closes.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
