@@ -267,21 +267,23 @@ impl Drop for InputCloseOnDrop {
         let Some(done) = self.0.take() else {
             return;
         };
-        let cleanup = async move {
-            done.await.expect("foreign stream cleanup failed");
-        };
         if let Some(context) = current_context() {
-            context
-                .defer_cleanup(cleanup)
-                .expect("current call accepts input stream cleanup");
-        } else {
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                drop(runtime.spawn(cleanup));
+            if context.defer_cleanup_result(done.clone()).is_ok() {
+                return;
             }
-            #[cfg(target_arch = "wasm32")]
-            wasm_bindgen_futures::spawn_local(cleanup);
+            trace!("current call closed before accepting input stream cleanup");
         }
+        let detached = async move {
+            if done.await.is_err() {
+                trace!("detached foreign stream cleanup failed");
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            drop(runtime.spawn(detached));
+        }
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(detached);
     }
 }
 

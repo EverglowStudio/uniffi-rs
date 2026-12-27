@@ -183,14 +183,22 @@ pin_project_lite::pin_project! {
                     drop(value);
                 });
                 if let Some(parent) = current_context() {
-                    parent
-                        .defer_cleanup(async move {
-                            delivery
-                                .wait_closed()
-                                .await
-                                .expect("discarded Rust output cleanup failed");
-                        })
-                        .expect("current call accepts undelivered output cleanup");
+                    let cleanup_delivery = delivery.clone();
+                    if parent
+                        .defer_cleanup_result(async move { cleanup_delivery.wait_closed().await })
+                        .is_err()
+                    {
+                        trace!("current call closed before accepting undelivered output cleanup");
+                        let cleanup = async move {
+                            let _ = delivery.wait_closed().await;
+                        };
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                            drop(runtime.spawn(cleanup));
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        wasm_bindgen_futures::spawn_local(cleanup);
+                    }
                 }
                 drop(discard);
             }
@@ -339,7 +347,7 @@ where
 
     pub fn poll(self: Arc<Self>, callback: Callback) {
         let ready = {
-            let mut locked = self.future.lock().unwrap();
+            let mut locked = self.future.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(future) = locked.as_mut() {
                 #[cfg(not(feature = "async-runtime"))]
                 if self.cancelled.load(Ordering::Acquire) {
@@ -377,7 +385,7 @@ where
     {
         // Removing before lowering keeps user conversion/destruction outside
         // the future lock. Correct bindings call complete only after Ready.
-        let future = self.future.lock().unwrap().take();
+        let future = self.future.lock().unwrap_or_else(|e| e.into_inner()).take();
         let result = future.and_then(|mut future| future.as_mut().complete());
         match result {
             Some(Ok(value)) => value,
@@ -393,23 +401,44 @@ where
     }
 
     pub fn free(&self) {
-        let future = self.future.lock().unwrap().take();
+        struct FinishFree<'a, FfiType, Callback>(&'a RustFuture<FfiType, Callback>)
+        where
+            Callback: RustFutureCallback + Send;
+
+        impl<FfiType, Callback> Drop for FinishFree<'_, FfiType, Callback>
+        where
+            Callback: RustFutureCallback + Send,
+        {
+            fn drop(&mut self) {
+                #[cfg(feature = "async-runtime")]
+                if let Some(parent) = current_context() {
+                    let context = self.0.context.clone();
+                    if parent
+                        .defer_cleanup_result(async move { context.wait_closed().await })
+                        .is_err()
+                    {
+                        trace!("current call closed before accepting nested future cleanup");
+                        let context = self.0.context.clone();
+                        let cleanup = async move {
+                            let _ = context.wait_closed().await;
+                        };
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                            drop(runtime.spawn(cleanup));
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        wasm_bindgen_futures::spawn_local(cleanup);
+                    }
+                }
+                self.0.scheduler.cancel();
+            }
+        }
+
+        let _finish = FinishFree(self);
+        let future = self.future.lock().unwrap_or_else(|e| e.into_inner()).take();
         // Drop business captures outside the lock. Normal bindings already
         // drove Ready; free alone is not an asynchronous-close confirmation.
         drop(future);
-        #[cfg(feature = "async-runtime")]
-        if let Some(parent) = current_context() {
-            let context = self.context.clone();
-            parent
-                .defer_cleanup(async move {
-                    context
-                        .wait_closed()
-                        .await
-                        .expect("freed Rust future cleanup failed");
-                })
-                .expect("current call accepts nested future cleanup");
-        }
-        self.scheduler.cancel();
     }
 }
 

@@ -997,4 +997,129 @@ mod lifecycle {
         assert_eq!(status.code, RustCallStatusCode::Success);
         future.free();
     }
+
+    #[test]
+    fn rust_future_free_catches_business_drop_panic_and_cancels_continuation() {
+        struct PanicOnDropFuture(Arc<AtomicUsize>);
+        impl Future for PanicOnDropFuture {
+            type Output = Result<u32, LiftArgsError>;
+            fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+                Poll::Pending
+            }
+        }
+        impl Drop for PanicOnDropFuture {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                panic!("business future drop failed");
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let future = Arc::new(RustFuture::<u32>::new(
+            PanicOnDropFuture(dropped.clone()),
+            crate::UniFfiTag,
+        ));
+        let continuation = observe(&future);
+        assert_eq!(continuation.get(), None);
+
+        // SAFETY: Handle owns the live RustFuture<u32> created above.
+        unsafe { rust_future_free::<u32>(Handle::from_arc(future)) };
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(continuation.get(), Some(&RustFuturePoll::Ready));
+    }
+
+    #[test]
+    fn free_and_undelivered_output_report_failing_cleanup_without_panicking() {
+        use rust_runtime::{CallContext, CancellationToken, CleanupFailure};
+
+        struct FailingCleanupGuard(Arc<AtomicUsize>);
+        impl Drop for FailingCleanupGuard {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                if let Some(context) = current_context() {
+                    context
+                        .defer_cleanup(async move {
+                            panic!("child cleanup failed");
+                        })
+                        .unwrap();
+                }
+            }
+        }
+        struct FailingCleanupOutput {
+            _guard: FailingCleanupGuard,
+        }
+        unsafe impl LowerReturn<crate::UniFfiTag> for FailingCleanupOutput {
+            type ReturnType = u32;
+            fn lower_return(_value: Self) -> Result<u32, crate::RustCallError> {
+                panic!("abandoned output must not be lowered")
+            }
+        }
+
+        for poll_before_free in [false, true] {
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let guard = FailingCleanupGuard(dropped.clone());
+            let future = Arc::new(RustFuture::<u32>::new(
+                async move { Ok(FailingCleanupOutput { _guard: guard }) },
+                crate::UniFfiTag,
+            ));
+            if poll_before_free {
+                assert_eq!(observe(&future).get(), Some(&RustFuturePoll::Ready));
+            }
+            let parent = CallContext::new(CancellationToken::new());
+            let mut releasing = Box::pin(parent.run(async move {
+                // Exercises `WrappedFuture::drop` (when polled ready) and `RustFuture::free`
+                // (when unpolled) reporting `CleanupFailed` via `defer_cleanup_result`.
+                future.free();
+            }));
+            assert_eq!(futures::executor::block_on(releasing.as_mut()), Ok(()));
+            assert_eq!(dropped.load(Ordering::SeqCst), 1);
+            assert!(matches!(
+                futures::executor::block_on(parent.wait_cleanup()),
+                Err(CleanupFailure::Reported(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn free_in_already_closed_parent_context_does_not_panic() {
+        use rust_runtime::{CallContext, CancellationToken};
+
+        struct FreeOnDrop(Option<Arc<RustFuture<u32>>>);
+        impl Drop for FreeOnDrop {
+            fn drop(&mut self) {
+                if let Some(future) = self.0.take() {
+                    future.free();
+                }
+            }
+        }
+
+        for poll_before_free in [false, true] {
+            let (resource, gate) = guard();
+            let future = Arc::new(RustFuture::<u32>::new(
+                async move {
+                    Ok(CleanupOutput {
+                        _resource: resource,
+                    })
+                },
+                crate::UniFfiTag,
+            ));
+            if poll_before_free {
+                assert_eq!(observe(&future).get(), Some(&RustFuturePoll::Ready));
+            }
+            drop(gate);
+            let parent = CallContext::new(CancellationToken::new());
+            parent
+                .defer_cleanup(async {
+                    panic!("parent cleanup failure leaves unreturned result for Run::drop");
+                })
+                .unwrap();
+            let mut run = parent.run(futures::future::ready(FreeOnDrop(Some(future))));
+            let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                futures::executor::block_on(&mut run)
+            }));
+            // `parent` is now closed, yet `Run::drop` enters `parent`'s scope while
+            // dropping the unreturned `FreeOnDrop`. This must not panic or abort.
+            drop(run);
+        }
+    }
 }

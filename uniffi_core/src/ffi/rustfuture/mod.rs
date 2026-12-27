@@ -239,5 +239,7 @@ where
 /// [rust_future_complete_and_free].
 pub unsafe fn rust_future_free<FfiType>(handle: Handle) {
     trace!("rust_future_free: {handle:?}");
-    Handle::into_arc::<RustFuture<FfiType>>(handle).free()
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Handle::into_arc::<RustFuture<FfiType>>(handle).free();
+    }));
 }

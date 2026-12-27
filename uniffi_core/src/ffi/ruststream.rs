@@ -213,7 +213,7 @@ fn with_registry<T: 'static, E: 'static, R>(
 ) -> R {
     #[cfg(not(all(target_arch = "wasm32", feature = "wasm-unstable-single-threaded")))]
     {
-        f(&mut registry.lock().unwrap())
+        f(&mut registry.lock().unwrap_or_else(|e| e.into_inner()))
     }
     #[cfg(all(target_arch = "wasm32", feature = "wasm-unstable-single-threaded"))]
     {
@@ -228,7 +228,7 @@ fn with_registry<T: 'static, E: 'static, R>(
 }
 
 #[cfg(feature = "async-runtime")]
-use rust_runtime::{current_context, BoxFuture, CallContext, CleanupFailed, Run, TaskError};
+use rust_runtime::{current_context, CallContext, CleanupFailed, Run, TaskError};
 
 #[cfg(feature = "async-runtime")]
 type StreamSlot<T, E> = Arc<Mutex<Poll<Option<Result<T, E>>>>>;
@@ -415,7 +415,7 @@ impl<T, E> RustStream<T, E> {
 
     fn cancel(&self) {
         let previous = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(*state, RustStreamState::Open { .. }) {
                 self.cancelled.store(true, Ordering::Release);
             }
@@ -454,7 +454,7 @@ struct PollLease<T, E> {
 impl<T, E> Drop for PollLease<T, E> {
     fn drop(&mut self) {
         {
-            let mut state = self.owner.state.lock().unwrap();
+            let mut state = self.owner.state.lock().unwrap_or_else(|e| e.into_inner());
             if let RustStreamState::Open {
                 stream,
                 next_pending,
@@ -544,15 +544,23 @@ impl<T, E> Future for RustStreamNext<T, E> {
                 let dropped = delivery.run(async move {
                     drop(value);
                 });
-                owner
+                let cleanup_delivery = delivery.clone();
+                if owner
                     .context
-                    .defer_cleanup(async move {
-                        delivery
-                            .wait_closed()
-                            .await
-                            .expect("discarded stream item cleanup failed");
-                    })
-                    .expect("live subscription accepts item cleanup");
+                    .defer_cleanup_result(async move { cleanup_delivery.wait_closed().await })
+                    .is_err()
+                {
+                    trace!("subscription closed before accepting discarded stream item cleanup");
+                    let cleanup = async move {
+                        let _ = delivery.wait_closed().await;
+                    };
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                        drop(runtime.spawn(cleanup));
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    wasm_bindgen_futures::spawn_local(cleanup);
+                }
                 drop(dropped);
             }
             #[cfg(not(feature = "async-runtime"))]
@@ -598,7 +606,7 @@ impl<T, E> Drop for RustStreamNext<T, E> {
         }
         let mut stale = None;
         if let Some(owner) = &self.owner {
-            let mut state = owner.state.lock().unwrap();
+            let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
             if let RustStreamState::Open {
                 next_pending,
                 pending_waker,
@@ -746,64 +754,78 @@ where
     T: UniffiCompatibleStreamValue,
     E: UniffiCompatibleStreamValue,
 {
-    // Cancellation can destroy an unpolled stream immediately. Keep both that
-    // destruction and the close waiter's handoff in the stream runtime scope.
-    let mut cancel = std::pin::pin!(rust_stream_runtime(async move {
-        #[cfg(feature = "async-runtime")]
-        {
-            let stream = with_registry(registry, |map| map.get(&handle.as_raw()).cloned());
-            if let Some(stream) = stream {
-                if ACTIVE_STREAM.with(|slot| slot.get() == Some(stream.key)) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Cancellation can destroy an unpolled stream immediately. Keep both that
+        // destruction and the close waiter's handoff in the stream runtime scope.
+        let mut cancel = std::pin::pin!(rust_stream_runtime(async move {
+            #[cfg(feature = "async-runtime")]
+            {
+                let stream = with_registry(registry, |map| map.get(&handle.as_raw()).cloned());
+                if let Some(stream) = stream {
+                    if ACTIVE_STREAM.with(|slot| slot.get() == Some(stream.key)) {
+                        stream.cancel();
+                        return;
+                    }
+                }
+                // Settle synchronous destruction immediately; hand off remaining work.
+                let mut close = Box::pin(rust_stream_close_async(registry, handle));
+                let waker = Waker::noop();
+                let _ = close.as_mut().poll(&mut Context::from_waker(waker));
+            }
+            #[cfg(not(feature = "async-runtime"))]
+            {
+                let stream = with_registry(registry, |map| map.remove(&handle.as_raw()));
+                if let Some(stream) = stream {
                     stream.cancel();
-                    return;
                 }
             }
-            // Settle synchronous destruction immediately; hand off remaining work.
-            let mut close = Box::pin(rust_stream_close_async(registry, handle));
-            let waker = Waker::noop();
-            let _ = close.as_mut().poll(&mut Context::from_waker(waker));
-        }
-        #[cfg(not(feature = "async-runtime"))]
-        {
-            let stream = with_registry(registry, |map| map.remove(&handle.as_raw()));
-            if let Some(stream) = stream {
-                stream.cancel();
-            }
-        }
+        }));
+        let _ = cancel
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
     }));
-    let _ = cancel
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()));
 }
 
 #[cfg(feature = "async-runtime")]
-struct CloseOnDrop {
-    future: Option<BoxFuture<'static, ()>>,
-    key: u64,
+struct CloseOnDrop<T: UniffiCompatibleStreamValue, E: UniffiCompatibleStreamValue> {
+    pending: Option<(&'static RustStreamRegistry<T, E>, CallContext, u64, u64)>,
 }
 #[cfg(feature = "async-runtime")]
-impl Drop for CloseOnDrop {
+impl<T: UniffiCompatibleStreamValue, E: UniffiCompatibleStreamValue> Drop for CloseOnDrop<T, E> {
     fn drop(&mut self) {
-        let Some(done) = self.future.take() else {
+        let Some((registry, context, raw, key)) = self.pending.take() else {
             return;
         };
-        if ACTIVE_STREAM.with(|slot| slot.get() == Some(self.key)) {
+        if ACTIVE_STREAM.with(|slot| slot.get() == Some(key)) {
             return;
         }
+        let run_cleanup = move |context: CallContext| async move {
+            let result = wait_stream_closed(context, key).await;
+            drop(with_registry(registry, |map| map.remove(&raw)));
+            result
+        };
         if let Some(parent) = current_context() {
-            parent
-                .defer_cleanup(done)
-                .expect("current call accepts stream cleanup");
-        } else {
-            // No private runtime: outside an executor, a later explicit close
-            // resumes the context retained in the registry.
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                drop(runtime.spawn(done));
+            if parent
+                .defer_cleanup_result(run_cleanup(context.clone()))
+                .is_ok()
+            {
+                return;
             }
-            #[cfg(target_arch = "wasm32")]
-            wasm_bindgen_futures::spawn_local(done);
+            trace!("current call closed before accepting stream cleanup");
         }
+        // No open CallContext: outside an executor, a later explicit close
+        // resumes the context retained in the registry.
+        let detached = async move {
+            if run_cleanup(context).await.is_err() {
+                trace!("detached stream cleanup failed");
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            drop(runtime.spawn(detached));
+        }
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(detached);
     }
 }
 
@@ -836,21 +858,15 @@ where
         return Ok(());
     };
     let context = stream.context.clone();
-    let dropped_context = context.clone();
     let raw = handle.as_raw();
     let key = stream.key;
     let mut guard = CloseOnDrop {
-        key,
-        future: Some(Box::pin(async move {
-            let result = wait_stream_closed(dropped_context, key).await;
-            drop(with_registry(registry, |map| map.remove(&raw)));
-            result.expect("stream cleanup failed");
-        })),
+        pending: Some((registry, context.clone(), raw, key)),
     };
     stream.cancel();
     let result = wait_stream_closed(context, key).await;
     drop(with_registry(registry, |map| map.remove(&raw)));
-    guard.future = None;
+    guard.pending = None;
     result
 }
 

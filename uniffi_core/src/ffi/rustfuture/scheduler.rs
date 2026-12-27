@@ -69,7 +69,7 @@ impl<Callback: RustFutureCallback> Scheduler<Callback> {
     /// `Cancelled` state, call the continuation immediately with the data.
     pub fn store(&self, callback: Callback) {
         let to_invoke = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
 
             match *state {
                 State::Empty => {
@@ -108,7 +108,7 @@ impl<Callback: RustFutureCallback> Scheduler<Callback> {
     /// runtime lock and may call cancel/free (which require this lock).
     pub fn wake(&self) {
         let callback = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
 
             match *state {
                 // If we had a continuation set, then call it and transition to the `Empty` state.
@@ -136,7 +136,7 @@ impl<Callback: RustFutureCallback> Scheduler<Callback> {
 
     pub fn cancel(&self) {
         let callback = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match mem::replace(&mut *state, State::Cancelled) {
                 State::Set(cb) => Some(cb),
                 _ => None,
@@ -149,6 +149,9 @@ impl<Callback: RustFutureCallback> Scheduler<Callback> {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        matches!(*self.state.lock().unwrap(), State::Cancelled)
+        matches!(
+            *self.state.lock().unwrap_or_else(|e| e.into_inner()),
+            State::Cancelled
+        )
     }
 }

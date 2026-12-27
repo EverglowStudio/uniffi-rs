@@ -911,3 +911,217 @@ mod review_p1_ready_handoff {
         });
     }
 }
+
+#[test]
+fn close_on_drop_handles_failing_cleanup_and_closed_parent_without_panicking() {
+    block_on(async {
+        // 1. Open parent context: failing stream cleanup is reported without panicking.
+        let reg = registry();
+        let (stream, counts, release) = probe(None);
+        let handle = rust_stream_new(reg, Box::pin(stream));
+        let parent = CallContext::new(CancellationToken::new());
+        let mut run =
+            Box::pin(parent.run(async move { rust_stream_close_async(reg, handle).await }));
+        assert!(poll!(&mut run).is_pending());
+        drop(run);
+        drop(release);
+        assert_eq!(parent.wait_closed().await, Ok(()));
+        assert!(matches!(
+            parent.wait_cleanup().await,
+            Err(rt::CleanupFailure::Reported(_))
+        ));
+        assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+        assert!(reg.lock().unwrap().is_empty());
+
+        // 2. Already-closed parent context: dropping a started close falls back cleanly.
+        let reg = registry();
+        let (stream, counts, release) = probe(None);
+        let handle = rust_stream_new(reg, Box::pin(stream));
+        let mut close = Box::pin(rust_stream_close_async(reg, handle));
+        assert!(poll!(&mut close).is_pending());
+        let parent = CallContext::new(CancellationToken::new());
+        parent
+            .defer_cleanup(async {
+                panic!("parent cleanup failure leaves close waiter for Run::drop");
+            })
+            .unwrap();
+        let mut run = parent.run(futures::future::ready(close));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            futures::executor::block_on(&mut run)
+        }));
+        drop(run);
+        release.send(()).unwrap();
+        while !reg.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(counts.cleaned.load(Ordering::SeqCst), 1);
+
+        // 3. Detached Tokio task outside any CallContext: failing cleanup does not panic.
+        let reg = registry();
+        let (stream, counts, release) = probe(None);
+        let handle = rust_stream_new(reg, Box::pin(stream));
+        let mut close = Box::pin(rust_stream_close_async(reg, handle));
+        assert!(poll!(&mut close).is_pending());
+        drop(close);
+        drop(release);
+        while !reg.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn discarded_uncommitted_item_cleanup_failure_does_not_panic() {
+    struct Item(Option<oneshot::Receiver<()>>);
+    impl Drop for Item {
+        fn drop(&mut self) {
+            let gate = self.0.take().unwrap();
+            rt::current_context()
+                .expect("discarded item drop context")
+                .defer_cleanup(async move {
+                    gate.await.unwrap();
+                })
+                .unwrap();
+        }
+    }
+    struct Producer {
+        item: Option<Item>,
+        reg: &'static RustStreamRegistry<Item, String>,
+        handle: Arc<Mutex<Option<Handle>>>,
+    }
+    impl Stream for Producer {
+        type Item = Result<Item, String>;
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let handle = self.handle.lock().unwrap().clone().unwrap();
+            rust_stream_cancel(self.reg, handle);
+            Poll::Ready(Some(Ok(self.item.take().unwrap())))
+        }
+    }
+    block_on(async {
+        let reg = registry();
+        let (release, gate) = oneshot::channel();
+        let slot = Arc::new(Mutex::new(None));
+        let handle = rust_stream_new(
+            reg,
+            Box::pin(Producer {
+                item: Some(Item(Some(gate))),
+                reg,
+                handle: slot.clone(),
+            }),
+        );
+        *slot.lock().unwrap() = Some(handle.clone());
+        let mut next = Box::pin(rust_stream_next_async(reg, handle.clone()));
+        assert!(poll!(&mut next).is_pending());
+        drop(release);
+        assert_eq!(rust_stream_close_async(reg, handle).await, Ok(()));
+        assert!(matches!(next.await, Err(error) if error.error.is::<StreamCancelled>()));
+        assert!(reg.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn rust_stream_cancel_catches_panicking_stream_drop() {
+    struct PanicDropStream(Arc<AtomicUsize>);
+    impl Stream for PanicDropStream {
+        type Item = Result<u32, String>;
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+    impl Drop for PanicDropStream {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("stream drop failed during cancel");
+        }
+    }
+    block_on(async {
+        let reg = registry();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let handle = rust_stream_new(reg, Box::pin(PanicDropStream(drops.clone())));
+        rust_stream_cancel(reg, handle);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn input_close_on_drop_handles_failing_close_and_closed_parent_without_panicking() {
+    #[derive(Clone)]
+    struct PanickingCloseOps {
+        closes: Arc<AtomicUsize>,
+        gate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+    }
+    impl ForeignInputStreamOps<u32, String> for PanickingCloseOps {
+        fn next(&self, _: Handle) -> ForeignInputStreamNextFuture<u32, String> {
+            Box::pin(pending())
+        }
+        fn cancel(&self, _: Handle) {}
+        fn close(&self, _: Handle) -> ForeignInputStreamCloseFuture {
+            let closes = self.closes.clone();
+            let gate = self.gate.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(gate) = gate {
+                    let _ = gate.await;
+                }
+                closes.fetch_add(1, Ordering::SeqCst);
+                panic!("foreign input close failed");
+            })
+        }
+    }
+
+    block_on(async {
+        // 1. Open parent context: failing close is reported without panicking.
+        let ops = PanickingCloseOps {
+            closes: Arc::default(),
+            gate: Arc::new(Mutex::new(None)),
+        };
+        let stream = UniFfiInputStream::new(Handle::from_raw_unchecked(1), ops.clone());
+        let parent = CallContext::new(CancellationToken::new());
+        parent
+            .run(async move {
+                drop(stream);
+            })
+            .await
+            .unwrap();
+        assert_eq!(parent.wait_closed().await, Ok(()));
+        assert!(matches!(
+            parent.wait_cleanup().await,
+            Err(rt::CleanupFailure::Reported(_))
+        ));
+        assert_eq!(ops.closes.load(Ordering::SeqCst), 1);
+
+        // 2. Already-closed parent context: dropping input stream falls back without panicking.
+        let (release, gate) = oneshot::channel();
+        let ops = PanickingCloseOps {
+            closes: Arc::default(),
+            gate: Arc::new(Mutex::new(Some(gate))),
+        };
+        let stream = UniFfiInputStream::new(Handle::from_raw_unchecked(2), ops.clone());
+        let parent = CallContext::new(CancellationToken::new());
+        parent
+            .defer_cleanup(async {
+                panic!("parent cleanup failure leaves input stream for Run::drop");
+            })
+            .unwrap();
+        let mut run = parent.run(futures::future::ready(stream));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            futures::executor::block_on(&mut run)
+        }));
+        drop(run);
+        release.send(()).unwrap();
+        while ops.closes.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        // 3. Detached Tokio task outside any CallContext: failing close does not panic.
+        let ops = PanickingCloseOps {
+            closes: Arc::default(),
+            gate: Arc::new(Mutex::new(None)),
+        };
+        let stream = UniFfiInputStream::new(Handle::from_raw_unchecked(3), ops.clone());
+        drop(stream);
+        while ops.closes.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    });
+}

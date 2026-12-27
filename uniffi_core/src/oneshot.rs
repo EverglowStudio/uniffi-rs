@@ -37,7 +37,7 @@ impl<T> Sender<T> {
     /// Send a value to the receiver
     pub fn send(self, value: T) {
         let waker = {
-            let mut inner = self.0.lock().unwrap();
+            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
             inner.value = Some(value);
             inner.waker.take()
         };
@@ -72,7 +72,7 @@ impl<T> Future for Receiver<T> {
     type Output = T;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         match inner.value.take() {
             Some(v) => Poll::Ready(v),
             None => {

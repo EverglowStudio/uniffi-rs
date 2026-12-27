@@ -91,7 +91,11 @@ impl<FfiType> OwnedForeignResult<FfiType> {
     }
     #[cfg(feature = "async-runtime")]
     fn discard(mut self) {
-        (self.discard)(self.value.take().unwrap());
+        if let Some(value) = self.value.take() {
+            // Never allow a malformed foreign callback result or panicking
+            // destructor to unwind out of deferred cleanup.
+            let _ = catch_unwind(AssertUnwindSafe(|| (self.discard)(value)));
+        }
     }
 }
 
@@ -112,10 +116,9 @@ fn discard_foreign_result<T: LiftReturn<UT>, UT>(result: ForeignFutureResult<T::
     } = result;
     match call_status.code {
         RustCallStatusCode::Success => {
-            drop(
-                T::try_lift_successful_return(return_value)
-                    .expect("discarded callback result must have valid ABI ownership"),
-            );
+            if let Err(_err) = T::try_lift_successful_return(return_value) {
+                trace!("discarded callback result failed ABI lift: {_err:?}");
+            }
             ManuallyDrop::into_inner(call_status.error_buf).destroy();
         }
         RustCallStatusCode::Error => {
@@ -142,11 +145,14 @@ impl<FfiType: UniffiCompatibleStreamValue> Drop for ForeignCallGuard<FfiType> {
         if let Some(receiver) = self.receiver.take() {
             #[cfg(feature = "async-runtime")]
             if let Some(context) = rust_runtime::current_context() {
-                context
+                if context
                     .defer_cleanup(async move {
                         receiver.await.discard();
                     })
-                    .expect("current call accepts foreign callback cleanup");
+                    .is_err()
+                {
+                    trace!("current call closed before accepting foreign callback cleanup");
+                }
             }
             #[cfg(not(feature = "async-runtime"))]
             drop(receiver);
@@ -190,11 +196,13 @@ pub extern "C" fn foreign_future_complete<T: LiftReturn<UT>, UT>(
     oneshot_handle: u64,
     result: ForeignFutureResult<T::ReturnType>,
 ) {
-    let channel = unsafe { oneshot::Sender::from_raw(oneshot_handle as *mut ()) };
-    channel.send(OwnedForeignResult {
-        value: Some(result),
-        discard: discard_foreign_result::<T, UT>,
-    });
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let channel = unsafe { oneshot::Sender::from_raw(oneshot_handle as *mut ()) };
+        channel.send(OwnedForeignResult {
+            value: Some(result),
+            discard: discard_foreign_result::<T, UT>,
+        });
+    }));
 }
 
 #[cfg(test)]
@@ -384,5 +392,92 @@ mod test {
         host.complete_success("owned late output".into());
         assert_eq!(call.as_mut().poll(&mut cx), Poll::Ready(Err(Cancelled)));
         assert_eq!(host.free_count(), 1);
+    }
+
+    #[cfg(feature = "async-runtime")]
+    #[test]
+    fn deferred_discard_catches_invalid_lift_and_panicking_drop() {
+        use rust_runtime::{CallContext, CancellationToken, Cancelled};
+
+        // 1. Invalid UTF-8 in a late Success payload fails try_lift_successful_return;
+        // discard must not panic and must still release error_buf.
+        let mut host = MockForeignFuture::new();
+        let context = CallContext::new(CancellationToken::new());
+        let mut call = Box::pin(context.run(host.rust_future.take().unwrap()));
+        let waker = Arc::new(NoopWaker).into();
+        let mut cx = Context::from_waker(&waker);
+        assert!(call.as_mut().poll(&mut cx).is_pending());
+        context.cancel();
+        assert!(call.as_mut().poll(&mut cx).is_pending());
+        let (callback, data) = *host.callback_info.get().unwrap();
+        callback(
+            data,
+            ForeignFutureResult {
+                // Length prefix 2 followed by invalid UTF-8 bytes.
+                return_value: RustBuffer::from_vec(vec![0, 0, 0, 2, 0xff, 0xfe]),
+                call_status: RustCallStatus::default(),
+            },
+        );
+        assert_eq!(call.as_mut().poll(&mut cx), Poll::Ready(Err(Cancelled)));
+        assert_eq!(futures::executor::block_on(context.wait_closed()), Ok(()));
+
+        // 2. A panicking destructor inside deferred discard must be caught by catch_unwind.
+        #[derive(Debug, PartialEq)]
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("discarded foreign value drop failed");
+            }
+        }
+        unsafe impl LiftReturn<crate::UniFfiTag> for PanicOnDrop {
+            type ReturnType = u32;
+            fn lift_foreign_return(_: u32, _: RustCallStatus) -> Self {
+                PanicOnDrop
+            }
+            fn try_lift_successful_return(_: u32) -> crate::Result<Self> {
+                Ok(PanicOnDrop)
+            }
+        }
+
+        let callback_info = Arc::new(OnceCell::new());
+        let info = callback_info.clone();
+        let future =
+            foreign_async_call::<_, PanicOnDrop, crate::UniFfiTag>(move |cb, cb_data, _| {
+                info.set((cb, cb_data)).unwrap();
+            });
+        let context = CallContext::new(CancellationToken::new());
+        let mut call = Box::pin(context.run(future));
+        assert!(call.as_mut().poll(&mut cx).is_pending());
+        context.cancel();
+        assert!(call.as_mut().poll(&mut cx).is_pending());
+        let (cb, cb_data) = *callback_info.get().unwrap();
+        cb(
+            cb_data,
+            ForeignFutureResult {
+                return_value: 1,
+                call_status: RustCallStatus::default(),
+            },
+        );
+        assert_eq!(call.as_mut().poll(&mut cx), Poll::Ready(Err(Cancelled)));
+        assert_eq!(futures::executor::block_on(context.wait_closed()), Ok(()));
+    }
+
+    #[cfg(feature = "async-runtime")]
+    #[test]
+    fn foreign_call_guard_drop_in_closed_context_does_not_panic() {
+        use rust_runtime::{CallContext, CancellationToken};
+
+        let host = MockForeignFuture::new();
+        let parent = CallContext::new(CancellationToken::new());
+        parent
+            .defer_cleanup(async {
+                panic!("parent cleanup failure leaves unreturned guard for Run::drop");
+            })
+            .unwrap();
+        let mut run = parent.run(futures::future::ready(host));
+        let _ = catch_unwind(AssertUnwindSafe(|| futures::executor::block_on(&mut run)));
+        // `parent` is already closed while `Run::drop` enters `parent` to drop `host`
+        // (and its pending `ForeignCallGuard`). Must not panic or abort.
+        drop(run);
     }
 }
