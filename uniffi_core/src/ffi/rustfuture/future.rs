@@ -274,6 +274,17 @@ where
                     if matches!(this.result.as_ref(), Some(Err(_))) {
                         ManuallyDrop::into_inner(drop_status.error_buf).destroy();
                     } else {
+                        // Drop any previously stored Ok(value) inside an unwind guard so a
+                        // second Drop panic cannot unwind across extern "C".
+                        let prev = this.result.take();
+                        if let Err(prev_drop_status) =
+                            try_rust_call(panic::AssertUnwindSafe(|| {
+                                drop(prev);
+                                Ok(())
+                            }))
+                        {
+                            ManuallyDrop::into_inner(prev_drop_status.error_buf).destroy();
+                        }
                         *this.result = Some(Err(drop_status));
                     }
                 }
