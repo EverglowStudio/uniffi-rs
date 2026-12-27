@@ -1122,6 +1122,11 @@ func testResourceLifecycle() async throws {
     try await testLeaseHandoff(resource)
     equal(try resource.syncPing(), 5)
     equal(resource.plainPing(), 3)
+    let openChild = resource.child()
+    equal(try await openChild.ping(), 41)
+    equal(try openChild.syncPing(), 41)
+    equal(try await openChild.nested().ping(), 42)
+    equal(try await drain(openChild.values(count: 2)), [41, 42])
     let otherTracker = UnifiedTracker()
     let openGate = UnifiedGate()
     openGate.open()
@@ -1147,6 +1152,36 @@ func testResourceLifecycle() async throws {
         _ = try resource.syncPing()
         preconditionFailure("new synchronous operation admitted after close started")
     } catch {}
+    // Non-throwing child accessors stay non-throwing while close is in progress and
+    // defer objectClosed until an actual FFI business call or stream pull runs.
+    let closingChild = resource.child()
+    do {
+        _ = try await closingChild.ping()
+        preconditionFailure("child from closing parent admitted async call")
+    } catch {
+        precondition(error.localizedDescription == "UniFFI resource is closing or closed")
+    }
+    do {
+        _ = try closingChild.syncPing()
+        preconditionFailure("child from closing parent admitted sync throwing call")
+    } catch {
+        precondition(error.localizedDescription == "UniFFI resource is closing or closed")
+    }
+    let closingNested = closingChild.nested()
+    do {
+        _ = try await closingNested.ping()
+        preconditionFailure("nested child from closing parent admitted async call")
+    } catch {
+        precondition(error.localizedDescription == "UniFFI resource is closing or closed")
+    }
+    let closingStream = closingChild.values(count: 2)
+    do {
+        _ = try await drain(closingStream)
+        preconditionFailure("stream from closed child admitted pull")
+    } catch {
+        precondition(error.localizedDescription == "UniFFI resource is closing or closed")
+    }
+    try await closingStream.close()
     equal(try await other.ping(), 7)
     precondition(!firstFinished.read())
     cleanup.open()
@@ -1154,6 +1189,24 @@ func testResourceLifecycle() async throws {
     equal(try await first.value, expected)
     equal(try await second.value, expected)
     equal(try await resource.close(), expected)
+    // After close finishes (handle == 0), non-throwing child accessors still return
+    // a closed wrapper instead of trapping, and deinit safely skips freeing handle 0.
+    do {
+        let closedChild = resource.child()
+        do {
+            _ = try await closedChild.ping()
+            preconditionFailure("child from closed parent admitted async call")
+        } catch {
+            precondition(error.localizedDescription == "UniFFI resource is closing or closed")
+        }
+        let closedNested = closedChild.nested()
+        do {
+            _ = try closedNested.syncPing()
+            preconditionFailure("nested child from closed parent admitted sync call")
+        } catch {
+            precondition(error.localizedDescription == "UniFFI resource is closing or closed")
+        }
+    }
     withExtendedLifetime(resource) { counts(tracker, 1, 0, 1, 1) }
     equal(otherTracker.counts().dropped, 0)
     equal(try await other.close(), expected)

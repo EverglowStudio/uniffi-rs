@@ -448,6 +448,134 @@ mod tests {
         assert!(source.contains("uniffiCloseTask = task"));
     }
 
+    #[test]
+    fn closed_parent_sync_child_accessors_stay_nonthrowing_and_typecheck() {
+        let mut ci = ComponentInterface::from_webidl(
+            r#"
+            namespace closed_child {};
+            [Error] enum ChildError { "Failed" };
+            interface Grandchild {
+                [Async] u32 ping();
+            };
+            interface Child {
+                Grandchild nested();
+                [Throws=ChildError] u32 sync_ping();
+                [Async] u32 ping();
+            };
+            interface Client {
+                Child auth();
+                [Async] void close();
+            };
+            "#,
+            "closed_child",
+        )
+        .unwrap();
+        let mut stream_method = MetadataGroup {
+            namespace: NamespaceMetadata {
+                crate_name: "closed_child".into(),
+                name: "closed_child".into(),
+            },
+            namespace_docstring: None,
+            items: BTreeSet::new(),
+        };
+        stream_method.add_item(Metadata::Method(uniffi_meta::MethodMetadata {
+            module_path: "closed_child".into(),
+            self_name: "Child".into(),
+            name: "events".into(),
+            orig_name: None,
+            is_async: false,
+            rust_async: false,
+            rust_return_is_result: false,
+            rust_stream_item_is_result: false,
+            inputs: vec![],
+            return_type: Some(Type::Stream {
+                item_type: Box::new(Type::UInt32),
+                error_type: None,
+                is_send: true,
+            }),
+            throws: None,
+            takes_self_by_arc: false,
+            checksum: None,
+            docstring: None,
+        }));
+        ci.add_metadata(stream_method).unwrap();
+        ci.derive_ffi_funcs().unwrap();
+        let root = toml::from_str(
+            r#"
+            [bindings.lifecycle]
+            close_methods = { Client = "close" }
+            [bindings.swift]
+            module_name = "ClosedChild"
+        "#,
+        )
+        .unwrap();
+        let config = parse_config(&ci, root).unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let out_dir = Utf8PathBuf::from_path_buf(tempdir.path().to_path_buf()).unwrap();
+        let mut components = vec![Component { ci, config }];
+        write_component_bindings(&mut components, None, &out_dir, false).unwrap();
+
+        let source = std::fs::read_to_string(out_dir.join("ClosedChild.swift")).unwrap();
+        // Sync child accessors and child stream factories keep their nonthrowing signatures
+        // and defer closed checks to actual FFI calls instead of trapping with `try!`.
+        assert!(source.contains("open func auth() -> Child {"));
+        assert!(source.contains("open func nested() -> Grandchild {"));
+        assert!(source.contains("open func events() -> UniFfiStream<UInt32> {"));
+        assert!(
+            source.contains("guard let uniffiHandle = try! self.uniffiCloneHandleIfOpen() else {")
+        );
+        assert!(source.contains("return try! FfiConverterTypeChild_lift(0)"));
+        assert!(source.contains("return try! FfiConverterTypeGrandchild_lift(0)"));
+
+        let usage_path = out_dir.join("UseClosedChild.swift");
+        std::fs::write(
+            &usage_path,
+            r#"
+private func useClosedChild(client: Client) async throws {
+    let auth: Child = client.auth()
+    let nested: Grandchild = auth.nested()
+    let stream: UniFfiStream<UInt32> = auth.events()
+    _ = try auth.syncPing()
+    _ = try await auth.ping()
+    _ = try await nested.ping()
+    try await client.close()
+    _ = stream
+}
+"#,
+        )
+        .unwrap();
+
+        let output = Command::new("swiftc")
+            .arg("-emit-sil")
+            .arg("-parse-as-library")
+            .arg("-whole-module-optimization")
+            .arg("-o")
+            .arg(out_dir.join("closed_child.sil"))
+            .arg("-module-name")
+            .arg("ClosedChildTest")
+            .arg("-swift-version")
+            .arg("6")
+            .arg("-strict-concurrency=complete")
+            .arg("-warnings-as-errors")
+            .arg("-I")
+            .arg(&out_dir)
+            .arg("-Xcc")
+            .arg(format!(
+                "-fmodule-map-file={}",
+                out_dir.join("ClosedChildFFI.modulemap")
+            ))
+            .arg(out_dir.join("ClosedChild.swift"))
+            .arg(&usage_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "swiftc closed-child typecheck failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     use super::*;
     use camino::Utf8PathBuf;
     use std::{collections::BTreeSet, process::Command};

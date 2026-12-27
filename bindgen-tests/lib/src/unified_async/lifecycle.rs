@@ -22,6 +22,33 @@ pub struct UnifiedLease {
     returned: AtomicBool,
 }
 
+#[derive(uniffi::Object)]
+pub struct UnifiedChild {
+    value: u32,
+}
+
+#[uniffi::export]
+impl UnifiedChild {
+    pub fn nested(&self) -> Arc<Self> {
+        Arc::new(Self {
+            value: self.value + 1,
+        })
+    }
+
+    pub async fn ping(&self) -> u32 {
+        self.value
+    }
+
+    pub fn sync_ping(&self) -> Result<u32, UnifiedError> {
+        Ok(self.value)
+    }
+
+    pub fn values(&self, count: u32) -> UniFfiStream<u32, UnifiedError> {
+        let base = self.value;
+        Box::pin(stream::iter((0..count).map(move |i| Ok(base + i))))
+    }
+}
+
 #[uniffi::export]
 impl UnifiedLease {
     pub async fn finish(&self) -> UnifiedLeaseStatus {
@@ -61,6 +88,10 @@ impl UnifiedLifecycle {
 
     pub fn plain_ping(&self) -> u32 {
         3
+    }
+
+    pub fn child(&self) -> Arc<UnifiedChild> {
+        Arc::new(UnifiedChild { value: 41 })
     }
 
     pub async fn pending(&self, body: Arc<UnifiedGate>) -> u32 {

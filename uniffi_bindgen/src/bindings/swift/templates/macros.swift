@@ -4,9 +4,10 @@
 // passed to rust via `arg_list_lowered`
 #}
 
-{%- macro to_ffi_call(func) -%}
+{%- macro to_ffi_call(func, precloned_handle=false) -%}
     {%- call is_try(func) %}{% endcall -%}
-    {%- if config.is_lifecycle_method(func.ffi_func().name()) %}
+    {%- let use_call_with_handle = !precloned_handle && config.is_object_method(func) -%}
+    {%- if use_call_with_handle %}
     self.uniffiCallWithHandle { uniffiHandle in
     {{ "try " }}
     {%- endif %}
@@ -32,7 +33,7 @@
     {{ func.ffi_func().name() }}(
         {%- match func.self_type() %}
         {%-     when Some(Type::Object { .. }) %}
-            {%- if config.is_lifecycle_method(func.ffi_func().name()) %}
+            {%- if precloned_handle || use_call_with_handle %}
             uniffiHandle,
             {%- else %}
             self.uniffiCloneHandle(),
@@ -51,7 +52,7 @@
     {%-     endif %}
     {%- endfor %}
 }
-    {%- if config.is_lifecycle_method(func.ffi_func().name()) %}
+    {%- if use_call_with_handle %}
     }
     {%- endif %}
 {%- endmacro -%}
@@ -78,6 +79,7 @@
 {%- call docstring(callable, indent) %}{% endcall %}
 {%- let stream_item_type = callable.stream_item_type().unwrap() %}
 {%- let managed = config.is_lifecycle_method(callable.ffi_func().name()) %}
+{%- let defers_closed_stream = config.defers_closed_stream_return(callable) %}
 {{ func_decl }} {{ callable.name()|fn_name }}{{ callable|input_stream_generics }}(
     {%- call arg_list_decl(callable) %}{% endcall -%})
     {%- call is_async(callable) %}{% endcall %}
@@ -86,7 +88,19 @@
     guard self.uniffiStreams.beginFactory() else { throw UniffiInternalError.objectClosed }
     defer { self.uniffiStreams.endFactory() }
     {%- endif %}
+    {%- if defers_closed_stream %}
+    guard let uniffiHandle = try! self.uniffiCloneHandleIfOpen() else {
+        return UniFfiStream(
+            handle: 0,
+            next: { _ in throw UniffiInternalError.objectClosed },
+            cancel: { _ in },
+            close: { _ in }
+        )
+    }
+    let __streamHandle: UInt64 = {% call to_ffi_call(callable, true) %}{% endcall %}
+    {%- else %}
     let __streamHandle: UInt64 = {% if callable.is_async() %}{% call call_async(callable, true) %}{% endcall %}{% else %}{% call to_ffi_call(callable) %}{% endcall %}{% endif %}
+    {%- endif %}
     return UniFfiStream(
         rustSubscriptionHandle: __streamHandle,
         {%- if managed %}
@@ -158,7 +172,14 @@ public convenience init{{ callable|input_stream_generics }}(
 {%- else %}
 {%-     match callable.return_type() -%}
 {%-         when Some(return_type) %}
+{%-             if config.defers_closed_object_return(callable) %}
+    guard let uniffiHandle = try! self.uniffiCloneHandleIfOpen() else {
+        return try! {{ return_type|lift_fn }}(0)
+    }
+    return try! {{ return_type|lift_fn }}({% call to_ffi_call(callable, true) %}{% endcall %})
+{%-             else %}
     return {% call is_try(callable) %}{% endcall %} {{ return_type|lift_fn }}({% call to_ffi_call(callable) %}{% endcall %})
+{%-             endif %}
 {%-         when None %}
 {%-             call to_ffi_call(callable) %}{% endcall %}
 {%-     endmatch %}
@@ -174,10 +195,8 @@ public convenience init{{ callable|input_stream_generics }}(
                     {%-     when Some(Type::Object { .. }) %}
                         {%- if close_handle %}
                         uniffiCloseHandle
-                        {%- else if config.is_lifecycle_method(callable.ffi_func().name()) %}
-                        try self.uniffiCloneHandleForCall(){% if !callable.arguments().is_empty() %},{% endif %}
                         {%- else %}
-                        self.uniffiCloneHandle(){% if !callable.arguments().is_empty() %},{% endif %}
+                        try self.uniffiCloneHandleForCall(){% if !callable.arguments().is_empty() %},{% endif %}
                         {%- endif %}
                     {%-     when Some(t) %}
                         {{ t|lower_fn }}(self){% if !callable.arguments().is_empty() %},{% endif %}

@@ -56,20 +56,33 @@ open class {{ impl_class_name }}: {{ protocol_name }}, {{ config.conformance_lis
     @_documentation(visibility: private)
 #endif
     public func uniffiCloneHandle() -> UInt64 {
-        {%- if has_lifecycle %}
-        // Nonthrowing synchronous APIs keep their nonthrowing signature.
         return try! uniffiCloneHandleForCall()
     }
 
-    private func uniffiCloneHandleForCall() throws -> UInt64 {
+    private func uniffiCloneHandleIfOpen() throws -> UInt64? {
+        {%- if has_lifecycle %}
         return try uniffiLifecycleLock.withLock {
             guard uniffiCloseTask == nil && handle != 0 else {
-                throw UniffiInternalError.objectClosed
+                return nil
             }
             return try rustCall { {{ obj.ffi_object_clone().name() }}(self.handle, $0) }
         }
+        {%- else %}
+        guard handle != 0 else {
+            return nil
+        }
+        return try rustCall { {{ obj.ffi_object_clone().name() }}(self.handle, $0) }
+        {%- endif %}
     }
 
+    private func uniffiCloneHandleForCall() throws -> UInt64 {
+        guard let cloned = try uniffiCloneHandleIfOpen() else {
+            throw UniffiInternalError.objectClosed
+        }
+        return cloned
+    }
+
+    {%- if has_lifecycle %}
     private func uniffiReleaseHandle() {
         let released = uniffiLifecycleLock.withLock {
             let released = handle
@@ -80,13 +93,11 @@ open class {{ impl_class_name }}: {{ protocol_name }}, {{ config.conformance_lis
             try! rustCall { {{ obj.ffi_object_free().name() }}(released, $0) }
         }
     }
+    {%- endif %}
 
     private func uniffiCallWithHandle<T>(_ body: (UInt64) throws -> T) throws -> T {
         // The FFI call consumes this clone independently of the wrapper owner.
         return try body(uniffiCloneHandleForCall())
-        {%- else %}
-        return try! rustCall { {{ obj.ffi_object_clone().name() }}(self.handle, $0) }
-        {%- endif %}
     }
 
     {%- match obj.primary_constructor() %}

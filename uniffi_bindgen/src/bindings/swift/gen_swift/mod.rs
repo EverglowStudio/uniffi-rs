@@ -263,6 +263,32 @@ impl Config {
         self.lifecycle_methods.contains(ffi_name)
     }
 
+    fn is_object_method(&self, callable: &impl Callable) -> bool {
+        matches!(callable.self_type(), Some(Type::Object { .. }))
+    }
+
+    fn is_object_return(ty: &Type) -> bool {
+        match ty {
+            Type::Object { .. } => true,
+            Type::Box { inner_type } => Self::is_object_return(inner_type),
+            _ => false,
+        }
+    }
+
+    fn defers_closed_object_return(&self, callable: &impl Callable) -> bool {
+        self.is_object_method(callable)
+            && !callable.is_async()
+            && !self.is_throwing(callable)
+            && callable.return_type().is_some_and(Self::is_object_return)
+    }
+
+    fn defers_closed_stream_return(&self, callable: &impl Callable) -> bool {
+        self.is_object_method(callable)
+            && callable.is_stream()
+            && !callable.is_async()
+            && !self.is_throwing(callable)
+    }
+
     /// The name of the Swift module containing the high-level foreign-language bindings.
     /// Panics if the module name hasn't been configured.
     pub fn module_name(&self) -> String {
