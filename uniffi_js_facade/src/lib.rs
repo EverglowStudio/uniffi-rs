@@ -13,8 +13,8 @@ use std::fmt;
 
 use uniffi_js_abi::{
     AsyncKind, ComponentId, DefaultValue, JsApiIr, JsArgument, JsCustomTypeConfig, JsOperation,
-    JsType, JsTypeKind, OperationId, OperationKind, OperationOwner, Ownership, PublicTarget, ScalarType,
-    TypeId, TypeSourceKey, ValueType,
+    JsType, JsTypeKind, OperationId, OperationKind, OperationOwner, Ownership, PublicTarget,
+    ScalarType, TypeId, TypeSourceKey, ValueType,
 };
 use uniffi_js_engine_schema::{
     BridgePlan, ClosePolicy, ConversionRecipe, RustBridgePlan, RustOperationPlan,
@@ -1234,7 +1234,11 @@ fn render_descriptors(
                 render_value_descriptor(ast, &argument.ty),
                 render_argument_default(argument.default.as_ref(), &argument.ty).0,
                 render_argument_default(argument.default.as_ref(), &argument.ty).1,
-                if argument.ownership == Ownership::BorrowedMut { ",mutableBytes:true" } else { "" }
+                if argument.ownership == Ownership::BorrowedMut {
+                    ",mutableBytes:true"
+                } else {
+                    ""
+                }
             ));
         }
         out.push_str("],returnType:");
@@ -2006,13 +2010,7 @@ fn render_type_declaration(
                         let fields = variant
                             .fields
                             .iter()
-                            .map(|field| {
-                                format!(
-                                    "readonly {}: {}",
-                                    field.name,
-                                    field_type(field)
-                                )
-                            })
+                            .map(|field| format!("readonly {}: {}", field.name, field_type(field)))
                             .collect::<Vec<_>>()
                             .join("; ");
                         format!("{{ readonly tag: \"{}\"; {} }}", variant.name, fields)
@@ -2298,11 +2296,7 @@ fn render_type_with_bytes(
             .unwrap_or_else(|| "never".to_owned()),
         ValueType::Optional(inner) => format!("{} | null", nested(inner)),
         ValueType::Sequence(inner) => format!("Array<{}>", nested(inner)),
-        ValueType::Map(key, value) => format!(
-            "Map<{}, {}>",
-            nested(key),
-            nested(value)
-        ),
+        ValueType::Map(key, value) => format!("Map<{}, {}>", nested(key), nested(value)),
         ValueType::Set(inner) => format!("Set<{}>", nested(inner)),
         ValueType::InputStream { item: inner, .. } => {
             format!("UniFfiInputStream<{}>", nested(inner))
@@ -2515,7 +2509,9 @@ mod tests {
         assert!(declaration.contains(
             "echo(options: CallOptions, _options?: __CallOptions): Promise<CallOptions<Uint8Array<ArrayBuffer>>>"
         ));
-        check_shared_business_types(&render_inventory(&ast).unwrap(), r#"
+        check_shared_business_types(
+            &render_inventory(&ast).unwrap(),
+            r#"
 import type {CallOptions, __CallOptions as InvocationOptions, Namespace} from './components/corpus/index.js';
 declare const api: Namespace;
 const business: CallOptions = { scores: new Map(), avatar: null };
@@ -2528,7 +2524,8 @@ if (bytes) new Blob([bytes]);
 const shared: Uint8Array<ArrayBuffer> = input.avatar;
 // @ts-expect-error business data cannot be passed as cancellation options
 api.echo(business, business);
-"#);
+"#,
+        );
     }
 
     #[test]
